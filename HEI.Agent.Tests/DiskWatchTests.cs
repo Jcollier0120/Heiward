@@ -205,8 +205,10 @@ public sealed class DiskWatchTests : IDisposable {
 			Assert.Equal("no-store", answer.Headers.CacheControl?.ToString());
 			using var doc = JsonDocument.Parse(await answer.Content.ReadAsStringAsync());
 			JsonElement root = doc.RootElement;
-			Assert.Equal(new[] { "app", "measuredAt", "previousAt", "everyMinutes", "status", "warnings", "thresholds", "drives", "caches", "cachesBytes" },
+			Assert.Equal(new[] { "app", "measuredAt", "previousAt", "everyMinutes", "status", "warnings", "thresholds", "drives", "caches", "cachesBytes", "virtualDisks", "winBack" },
 				root.EnumerateObject().Select(p => p.Name));
+			// This PC's own expandable virtual disks (DevDrives): a list, empty on a PC without.
+			Assert.Equal(JsonValueKind.Array, root.GetProperty("virtualDisks").ValueKind);
 			Assert.Equal("heiward", root.GetProperty("app").GetString());
 			Assert.Equal("2026-10-04T13:00:00Z", root.GetProperty("measuredAt").GetString());
 			Assert.Equal("2026-10-04T12:00:00Z", root.GetProperty("previousAt").GetString());

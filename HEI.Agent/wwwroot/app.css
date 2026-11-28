@@ -618,6 +618,14 @@ body > .titlebar { box-sizing: border-box; width: 100%; max-width: 1704px; margi
 .type-bytes { text-align: right; white-space: nowrap; }
 .glance-list { margin: 0; padding-left: 18px; font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
 .glance-list .warn-line { color: var(--drive-low); }
+/* Dev Drives, under At a glance: their files, and the card that wins back what they hold beyond what they use. */
+.devdrives .glance-sub { margin-bottom: 0; }
+.devdrives .good-text { color: var(--ok); font-weight: 600; }
+.devdrives > .warn-line { color: var(--drive-low); margin: 0; }
+.devdrives-card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; background: var(--surface); display: flex; flex-direction: column; gap: 8px; }
+.devdrives-card p { margin: 0; }
+.devdrives-offer { font-weight: 600; font-size: 14px; }
+.devdrives-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 
 /* Where the duplicates are */
 .hotspots { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }

@@ -230,7 +230,7 @@ namespace HEI.Agent {
 		/// GET /api/disk's answer, from the last reading (null before the first), with <paramref name="drivesNow"/>' free
 		/// space in place of the reading's (<see cref="Drives"/>, asked for at the request): see the README.
 		/// </summary>
-		internal static object Answer(DiskReading? r, IReadOnlyList<DiskDrive>? drivesNow = null) {
+		internal static object Answer(DiskReading? r, IReadOnlyList<DiskDrive>? drivesNow = null, DevDrives.Look? devDrives = null) {
 			var warnings = new List<string>();
 			string status = "unknown";
 			IReadOnlyList<DiskDrive> drives = drivesNow ?? r?.Drives ?? new();
@@ -241,6 +241,8 @@ namespace HEI.Agent {
 				foreach (DiskCache c in r?.Caches ?? new())
 					if (c.GrewBytes > GrowthBytes)
 						warnings.Add($"{c.Name} grew {Format.Bytes(c.GrewBytes.Value)} since the reading before ({Format.Bytes(c.Bytes - c.GrewBytes.Value)} to {Format.Bytes(c.Bytes)})");
+				// The Dev Drives' files, after the drives and the caches: each line starts "Dev Drives: " (DevDrives.Warnings).
+				if (devDrives != null) warnings.AddRange(DevDrives.Warnings(devDrives));
 				status = drives.Any(d => d.Level == "alert") ? "alert" : warnings.Count > 0 ? "warn" : "ok";
 			}
 			return new {
@@ -254,6 +256,9 @@ namespace HEI.Agent {
 				drives = drives.Select(d => new { root = d.Root, label = d.Label, totalBytes = d.TotalBytes, freeBytes = d.FreeBytes, percentFree = d.PercentFree, level = d.Level }),
 				caches = (r?.Caches ?? new()).Select(c => new { name = c.Name, path = c.Path, bytes = c.Bytes, files = c.Files, grewBytes = c.GrewBytes, sameAs = c.SameAs }),
 				cachesBytes = (r?.Caches ?? new()).Where(c => c.SameAs == null).Sum(c => c.Bytes),
+				// Measured at the request (a minute's cache), not by the daily reading: empty on a PC without such disks.
+				virtualDisks = devDrives == null ? new List<object>() : DevDrives.Disks(devDrives),
+				winBack = devDrives == null || (devDrives.Disks.Count == 0 && devDrives.Plan == null) ? null : DevDrives.WinBack(devDrives),
 			};
 		}
 	}

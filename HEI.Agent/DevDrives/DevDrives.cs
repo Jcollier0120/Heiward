@@ -1,0 +1,546 @@
+// /*
+//     Copyright (C) 2026 Jeremy Collier
+//     This file is part of VideoDuplicateFinder
+//     VideoDuplicateFinder is free software: you can redistribute it and/or modify
+//     it under the terms of the GNU Affero General Public License as published by
+//     the Free Software Foundation, either version 3 of the License, or
+//     (at your option) any later version.
+//     VideoDuplicateFinder is distributed in the hope that it will be useful,
+//     but WITHOUT ANY WARRANTY without even the implied warranty of
+//     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//     GNU Affero General Public License for more details.
+//     You should have received a copy of the GNU Affero General Public License
+//     along with VideoDuplicateFinder.  If not, see <http://www.gnu.org/licenses/>.
+// */
+//
+
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Reflection;
+using System.Security.Principal;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace HEI.Agent {
+	/// <summary>An expandable virtual disk attached on this PC (a Dev Drive's file, mostly), as measured now.</summary>
+	/// <param name="File">Its file: "C:\Dev Data.vhdx".</param>
+	/// <param name="Letters">Where its volumes have drive letters: "E:\".</param>
+	/// <param name="SlackBytes">How much more the file holds than its volumes use: what a compaction can give back, at most.</param>
+	/// <param name="GrowBytes">How much more the file can still grow, up to the disk's size.</param>
+	/// <param name="HostRoot">The drive the file is on: "C:\".</param>
+	/// <param name="BeyondHostBytes">How much more it can grow than its host drive has free: space its drive shows that isn't there.</param>
+	sealed record VirtualDisk(string File, IReadOnlyList<string> Letters, string Label, bool DevDrive, long FileBytes, long MaxBytes, long UsedBytes,
+		long SlackBytes, long GrowBytes, string HostRoot, long HostTotalBytes, long HostFreeBytes, long BeyondHostBytes) {
+		/// <summary>"E: Dev Data", "Dev Data", "E:": how the page names it.</summary>
+		public string Name => string.Join(" ", new[] { string.Join(", ", Letters.Select(l => l.TrimEnd('\\'))), Label }.Where(s => s.Length > 0)) is { Length: > 0 } n ? n : Path.GetFileNameWithoutExtension(File);
+	}
+
+	/// <summary>The job's plan.json (<see cref="DevDrives"/>): written by Heiward's setup, read by compact.ps1.</summary>
+	sealed class DevDrivesPlan {
+		public int Version { get; set; } = 1;
+		/// <summary>The disks the person said yes to: the only ones the job touches.</summary>
+		public List<string> Disks { get; set; } = new();
+		/// <summary>The accounts (SIDs) that may read the job's tasks, and start "Get ready".</summary>
+		public List<string> Users { get; set; } = new();
+		/// <summary>hei.exe's paths: once none is there, Heiward is gone, and the job removes itself.</summary>
+		public List<string> Heiward { get; set; } = new();
+		public long WorthBytes { get; set; } = DevDrives.WorthBytes;
+		public long LowHostWorthBytes { get; set; } = DevDrives.LowHostWorthBytes;
+		public double LowHostPercent { get; set; } = DevDrives.LowHostPercent;
+		public long MinDiskBytes { get; set; } = DevDrives.MinDiskBytes;
+		public int EveryDays { get; set; } = DevDrives.EveryDays;
+		public int MaxTries { get; set; } = DevDrives.MaxTries;
+		public DevDrivesTasks Tasks { get; set; } = new();
+		public DateTime? SetUpUtc { get; set; }
+	}
+
+	sealed class DevDrivesTasks {
+		public string Ready { get; set; } = DevDrives.ReadyTask;
+		public string Restart { get; set; } = DevDrives.RestartTask;
+	}
+
+	/// <summary>The job's state.json, as compact.ps1 keeps it.</summary>
+	sealed class DevDrivesState {
+		/// <summary>When the restart task was registered; null while none is.</summary>
+		public DateTime? ArmedUtc { get; set; }
+		public long? ArmedBytes { get; set; }
+		public List<string>? ArmedFiles { get; set; }
+		public int Tries { get; set; }
+		public DateTime? LastRunUtc { get; set; }
+		/// <summary>Newest first.</summary>
+		public List<DevDrivesRun> Runs { get; set; } = new();
+	}
+
+	sealed class DevDrivesRun {
+		public DateTime? StartedUtc { get; set; }
+		public DateTime? EndedUtc { get; set; }
+		public double Seconds { get; set; }
+		/// <summary>"done", "failed", "stopped" (a sign-in, or a restart mid-run), "skipped" or "waited" (someone was signed in already).</summary>
+		public string Outcome { get; set; } = "";
+		public string Why { get; set; } = "";
+		public long WonBytes { get; set; }
+		public List<DevDrivesDiskRun> Disks { get; set; } = new();
+	}
+
+	sealed class DevDrivesDiskRun {
+		public string File { get; set; } = "";
+		public List<string> Letters { get; set; } = new();
+		public string Label { get; set; } = "";
+		public long BeforeBytes { get; set; }
+		public long AfterBytes { get; set; }
+		public long WonBytes { get; set; }
+		public double Seconds { get; set; }
+		public string Outcome { get; set; } = "";
+		public string Why { get; set; } = "";
+	}
+
+	/// <summary>Heiward's own notes about the job, in its folder: what it asked of "Get ready" and what it toasted.</summary>
+	sealed class DevDrivesNotes {
+		public DateTime? AskedUtc { get; set; }
+		public DateTime? OfferedUtc { get; set; }
+		public DateTime? ToldRunUtc { get; set; }
+		/// <summary>The last time turning the job on or off didn't work, and why, for the page.</summary>
+		public string? Error { get; set; }
+		public DateTime? ErrorUtc { get; set; }
+
+		static string FilePath => Path.Combine(AgentPaths.Home, "devdrives.json");
+
+		public static DevDrivesNotes Load() {
+			try { return File.Exists(FilePath) ? JsonSerializer.Deserialize<DevDrivesNotes>(File.ReadAllText(FilePath), AgentConfig.Json) ?? new() : new(); }
+			catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return new(); }
+		}
+
+		public void Save() {
+			try { AgentPaths.WriteAtomic(FilePath, JsonSerializer.Serialize(this, AgentConfig.Json)); }
+			catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+		}
+	}
+
+	/// <summary>
+	/// Winning back the space Dev Drives hold on their host drive. A Dev Drive kept in an expandable VHDX file grows as it
+	/// fills, and Windows never shrinks the file when things are deleted: here, 23 GB more than the drive used. Heiward
+	/// measures every attached expandable virtual disk (no elevation: <see cref="Measure"/>), shows it where it shows disk
+	/// space, and offers once to win it back. Turned on (one Windows prompt), it sets up a job in
+	/// %ProgramFiles%\Heiward\Dev Drives that runs as SYSTEM at the next restart, before anyone signs in: compact.ps1 trims
+	/// each approved disk's free space, detaches it, compacts it read-only and attaches it again as Windows had it, with
+	/// the same volumes at the same letters. It does nothing until the person turns it on, touches only the disks they saw
+	/// and said yes to, runs only when enough would come back, and at most every <see cref="EveryDays"/> days.
+	/// </summary>
+	static class DevDrives {
+		/// <summary>What a run must be able to win back, on one host drive, to be worth a restart's minute.</summary>
+		public const long WorthBytes = 10L << 30;
+		/// <summary>The same when the host drive is below <see cref="LowHostPercent"/>% free.</summary>
+		public const long LowHostWorthBytes = 4L << 30;
+		public const double LowHostPercent = 15;
+		/// <summary>A disk with less to give back than this is left alone.</summary>
+		public const long MinDiskBytes = 1L << 30;
+		public const int EveryDays = 3, MaxTries = 3;
+		public const string ReadyTask = @"\Heiward\Dev Drives\Get ready", RestartTask = @"\Heiward\Dev Drives\At the next restart";
+		/// <summary>"Get ready" asked at most this often, unless a disk needs putting back.</summary>
+		static readonly TimeSpan AskEvery = TimeSpan.FromHours(6);
+		/// <summary>The measure is kept this long: the page asks every 20 seconds, and it doesn't change by the second.</summary>
+		static readonly TimeSpan KeepMeasure = TimeSpan.FromSeconds(60);
+
+		/// <summary>Where the job lives: %ProgramFiles%\Heiward\Dev Drives, changed only by administrators and SYSTEM.</summary>
+		public static string Folder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Heiward", "Dev Drives");
+
+		// ---------------------------------------------------------------- the measure
+
+		static readonly object measureLock = new();
+		static (DateTime At, IReadOnlyList<VirtualDisk> Disks)? measured;
+
+		/// <summary>The expandable virtual disks attached now, Windows' own boot disk left out; empty where there are none (or Windows won't say).</summary>
+		public static IReadOnlyList<VirtualDisk> Measure() {
+			lock (measureLock) {
+				if (measured is { } m && DateTime.UtcNow - m.At < KeepMeasure && DateTime.UtcNow >= m.At) return m.Disks;
+				IReadOnlyList<VirtualDisk> disks;
+				try { disks = HeiVhd.Disks.Attached().Where(d => d.Expandable && !d.System && d.Measured).Select(Of).ToList(); }
+				catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or Win32Exception or IOException or UnauthorizedAccessException) { disks = []; }
+				measured = (DateTime.UtcNow, disks);
+				return disks;
+			}
+		}
+
+		internal static VirtualDisk Of(HeiVhd.Disk d) {
+			var letters = d.Volumes.SelectMany(v => v.Paths).Where(p => p.Length == 3).ToList();
+			string label = d.Volumes.Select(v => v.Label).FirstOrDefault(l => !string.IsNullOrEmpty(l)) ?? "";
+			return new VirtualDisk(d.File, letters, label, d.Volumes.Any(v => v.DevDrive), d.FileBytes, d.MaxBytes, d.UsedBytes, d.SlackBytes, d.GrowBytes,
+				d.Host, d.HostTotalBytes, d.HostFreeBytes, d.BeyondHostBytes);
+		}
+
+		/// <summary>
+		/// The disks a run would compact now, biggest first, as compact.ps1's Get-Worth chooses them: those of
+		/// <paramref name="approved"/> (all, when null) with at least <see cref="DevDrivesPlan.MinDiskBytes"/> to give back, and
+		/// only on a host drive where together they reach <see cref="DevDrivesPlan.WorthBytes"/> (less when it's low on space).
+		/// </summary>
+		internal static List<VirtualDisk> Worth(IReadOnlyList<VirtualDisk> disks, DevDrivesPlan rules, IReadOnlyCollection<string>? approved = null) {
+			var chosen = new List<VirtualDisk>();
+			var fit = disks.Where(d => d.SlackBytes >= rules.MinDiskBytes && (approved == null || approved.Contains(d.File, StringComparer.OrdinalIgnoreCase)));
+			foreach (var host in fit.GroupBy(d => d.HostRoot, StringComparer.OrdinalIgnoreCase)) {
+				VirtualDisk d0 = host.First();
+				bool low = d0.HostTotalBytes > 0 && 100.0 * d0.HostFreeBytes / d0.HostTotalBytes < rules.LowHostPercent;
+				if (host.Sum(d => d.SlackBytes) >= (low ? rules.LowHostWorthBytes : rules.WorthBytes)) chosen.AddRange(host);
+			}
+			return chosen.OrderByDescending(d => d.SlackBytes).ToList();
+		}
+
+		// ---------------------------------------------------------------- the job's files
+
+		static T? Read<T>(string name) where T : class {
+			try {
+				string path = Path.Combine(Folder, name);
+				return File.Exists(path) ? JsonSerializer.Deserialize<T>(File.ReadAllText(path).TrimStart('\uFEFF'), AgentConfig.Json) : null;
+			}
+			catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return null; }
+		}
+
+		/// <summary>The job's plan; null while it's off.</summary>
+		public static DevDrivesPlan? Plan() => Read<DevDrivesPlan>("plan.json") is { Disks.Count: > 0 } p ? p : null;
+		public static DevDrivesState? State() => Read<DevDrivesState>("state.json");
+		/// <summary>A run of the job is under way, or one stopped mid-disk and something is still to put back.</summary>
+		static bool RunningFile() { try { return File.Exists(Path.Combine(Folder, "running.json")); } catch { return false; } }
+
+		// ---------------------------------------------------------------- what the page and /api/disk show
+
+		/// <summary>One look at the job and the disks, for the page, /api/disk and the tend.</summary>
+		internal sealed record Look(IReadOnlyList<VirtualDisk> Disks, DevDrivesPlan? Plan, DevDrivesState? State, bool Running, DevDrivesNotes Notes, DateTime NowUtc) {
+			public DevDrivesPlan Rules => Plan ?? new DevDrivesPlan();
+			/// <summary>What a run would win back now, of the disks it would compact (approved ones, once it's on).</summary>
+			public List<VirtualDisk> Worth => DevDrives.Worth(Disks, Rules, Plan?.Disks);
+			/// <summary>The same for every disk, approved or not: what the card offers.</summary>
+			public List<VirtualDisk> Offer => DevDrives.Worth(Disks, Rules);
+			public bool Armed => State?.ArmedUtc != null;
+			public DevDrivesRun? LastRun => State?.Runs.FirstOrDefault(r => r.Outcome != "waited") ?? State?.Runs.FirstOrDefault();
+			/// <summary>The next run may be armed from then (a run went less than <see cref="DevDrivesPlan.EveryDays"/> days ago); null when now.</summary>
+			public DateTime? WaitsUntilUtc => State?.LastRunUtc is { } last && last.AddDays(Rules.EveryDays) > NowUtc ? last.AddDays(Rules.EveryDays) : null;
+			/// <summary>An approved disk isn't attached although Windows attaches it (or a run stopped mid-disk): the job puts it back.</summary>
+			public bool Missing => Plan != null && (Running || Plan.Disks.Any(f => !Disks.Any(d => d.File.Equals(f, StringComparison.OrdinalIgnoreCase)) && AutoAttached(f)));
+		}
+
+		public static Look Now(DateTime? nowUtc = null) => new(Measure(), Plan(), State(), RunningFile(), DevDrivesNotes.Load(), nowUtc ?? DateTime.UtcNow);
+
+		/// <summary>Windows attaches the file at boot (its AutoAttachVirtualDisks entry, readable by everyone).</summary>
+		static bool AutoAttached(string file) {
+			try {
+				using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\AutoAttachVirtualDisks");
+				if (key == null) return false;
+				foreach (string name in key.GetSubKeyNames()) {
+					using var entry = key.OpenSubKey(name);
+					if (entry?.GetValue("Path") is string path && path.Equals(file, StringComparison.OrdinalIgnoreCase)) return true;
+				}
+			}
+			catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+			return false;
+		}
+
+		/// <summary>
+		/// /api/state's devDrives, for the page's Dev Drives block on the Drives tab: null on a PC without an expandable
+		/// virtual disk and without the job. The files' paths only with developer mode on (<paramref name="paths"/>).
+		/// <paramref name="pending"/> comes first: <see cref="Pending"/> notes a request that just ended, which <paramref name="look"/> then reads.
+		/// </summary>
+		internal static object? View(string? pending, Func<Look> look, bool paths, bool manor) => View(look(), paths, manor, pending);
+
+		internal static object? View(Look look, bool paths, bool manor, string? pending) {
+			if (look.Disks.Count == 0 && look.Plan == null) return null;
+			var worth = look.Plan != null ? look.Worth : look.Offer;
+			DevDrivesRun? last = look.LastRun;
+			return new {
+				on = look.Plan != null,
+				// The page waits for the Windows prompt and the setup ("on" or "off") while this says so.
+				pending,
+				manor,
+				disks = look.Disks.Select(d => new {
+					name = d.Name, letters = d.Letters, label = d.Label, devDrive = d.DevDrive, file = paths ? d.File : null, host = d.HostRoot.Length == 3 ? d.HostRoot : null,
+					fileBytes = d.FileBytes, maxBytes = d.MaxBytes, usedBytes = d.UsedBytes, slackBytes = d.SlackBytes, growBytes = d.GrowBytes,
+					hostFreeBytes = d.HostFreeBytes, beyondHostBytes = d.BeyondHostBytes,
+					approved = look.Plan?.Disks.Contains(d.File, StringComparer.OrdinalIgnoreCase) ?? false,
+					chosen = worth.Contains(d),
+				}),
+				slackBytes = look.Disks.Sum(d => d.SlackBytes),
+				// What the next run could win back, or the card offers: 0 when it isn't worth a restart.
+				worthBytes = worth.Sum(d => d.SlackBytes),
+				thresholds = new { worthBytes = look.Rules.WorthBytes, lowHostWorthBytes = look.Rules.LowHostWorthBytes, lowHostPercent = look.Rules.LowHostPercent, everyDays = look.Rules.EveryDays },
+				armed = look.Armed,
+				armedBytes = look.Armed ? look.State?.ArmedBytes : null,
+				waitsUntilUtc = look.Plan != null && !look.Armed ? look.WaitsUntilUtc : null,
+				running = look.Running,
+				lastRun = last == null ? null : new {
+					startedUtc = last.StartedUtc, endedUtc = last.EndedUtc, seconds = last.Seconds, outcome = last.Outcome, why = last.Why, wonBytes = last.WonBytes,
+					disks = last.Disks.Select(r => new {
+						name = new VirtualDisk(r.File, r.Letters, r.Label, true, 0, 0, 0, 0, 0, "", 0, 0, 0).Name, file = paths ? r.File : null,
+						beforeBytes = r.BeforeBytes, afterBytes = r.AfterBytes, wonBytes = r.WonBytes, seconds = r.Seconds, outcome = r.Outcome, why = r.Why,
+					}),
+				},
+				// All the runs' total, for "won back so far".
+				wonBytes = look.State?.Runs.Sum(r => r.WonBytes) ?? 0,
+				error = look.Notes.ErrorUtc is { } at && look.NowUtc - at < TimeSpan.FromDays(1) ? look.Notes.Error : null,
+			};
+		}
+
+		/// <summary>/api/disk's virtualDisks: every expandable virtual disk attached, measured now (see the README).</summary>
+		internal static object Disks(Look look) => look.Disks.Select(d => new {
+			file = d.File, name = d.Name, letters = d.Letters, label = d.Label, devDrive = d.DevDrive, host = d.HostRoot,
+			fileBytes = d.FileBytes, maxBytes = d.MaxBytes, usedBytes = d.UsedBytes, slackBytes = d.SlackBytes, growBytes = d.GrowBytes,
+			hostFreeBytes = d.HostFreeBytes, beyondHostBytes = d.BeyondHostBytes,
+		}).ToList();
+
+		/// <summary>/api/disk's winBack: the job, on or off, what it would win back, and its last run (see the README).</summary>
+		internal static object WinBack(Look look) {
+			DevDrivesRun? last = look.LastRun;
+			return new {
+				on = look.Plan != null,
+				worthBytes = (look.Plan != null ? look.Worth : look.Offer).Sum(d => d.SlackBytes),
+				armed = look.Armed,
+				armedBytes = look.Armed ? look.State?.ArmedBytes : null,
+				waitsUntilUtc = look.Plan != null && !look.Armed ? look.WaitsUntilUtc : null,
+				lastRun = last == null ? null : new { endedUtc = last.EndedUtc, outcome = last.Outcome, why = last.Why, wonBytes = last.WonBytes, seconds = last.Seconds },
+			};
+		}
+
+		/// <summary>The stable start of every /api/disk warning about the Dev Drives job, which an alarm can be keyed on.</summary>
+		public const string WarningPrefix = "Dev Drives: ";
+
+		/// <summary>
+		/// /api/disk's warnings about the job: enough to win back with the job off; the last run failed, or left a drive
+		/// to put back. Each starts with <see cref="WarningPrefix"/>, never a drive's root, so it isn't taken for a drive's.
+		/// </summary>
+		internal static List<string> Warnings(Look look) {
+			var warnings = new List<string>();
+			if (look.Plan == null) {
+				long offer = look.Offer.Sum(d => d.SlackBytes);
+				if (offer > 0)
+					warnings.Add($"{WarningPrefix}{Format.Bytes(offer)} could come back from {Names(look.Offer)}, whose files hold more than they use. Turn it on in Heiward to win it back at the next restart.");
+				return warnings;
+			}
+			if (look.Missing)
+				warnings.Add($"{WarningPrefix}a drive Heiward compacts isn't attached as it was. Heiward puts it back within the hour; else restart the PC.");
+			if (look.LastRun is { Outcome: "failed" } failed && failed.EndedUtc is { } ended && look.NowUtc - ended < TimeSpan.FromDays(look.Rules.EveryDays + 1))
+				warnings.Add($"{WarningPrefix}winning back space at the restart of {ended.ToLocalTime():d MMM HH:mm} didn't work: {failed.Why}");
+			return warnings;
+		}
+
+		static string Names(IReadOnlyList<VirtualDisk> disks) => disks.Count == 1 ? disks[0].Name : string.Join(", ", disks.Take(disks.Count - 1).Select(d => d.Name)) + " and " + disks[^1].Name;
+
+		// ---------------------------------------------------------------- tending, from the page's process
+
+		/// <summary>The page's own clock for the job: two minutes after it starts, then hourly, until it stops.</summary>
+		public static async Task RunAsync(AgentConfig cfg, CancellationToken ct) {
+			try {
+				await Task.Delay(TimeSpan.FromMinutes(2), ct);
+				while (!ct.IsCancellationRequested) {
+					try { await TendAsync(cfg, ct); }
+					catch (Exception e) when (e is not OperationCanceledException) { AgentPaths.AppendLog("Dev Drives: tending failed: " + e.Message); }
+					await Task.Delay(TimeSpan.FromHours(1), ct);
+				}
+			}
+			catch (OperationCanceledException) { /* the page is closing */ }
+		}
+
+		/// <summary>
+		/// Once an hour from the page's process (<see cref="DiskWatch.RunAsync"/>): asks "Get ready" (as SYSTEM, which the
+		/// person's account may start and nothing more) when the job should arm, disarm or put a drive back; and without a
+		/// manor, a notification for each run's result and, once, the offer. At a manor, /api/disk's warnings reach the
+		/// staff instead.
+		/// </summary>
+		public static async Task TendAsync(AgentConfig cfg, CancellationToken ct) {
+			Look look = Now();
+			DevDrivesNotes notes = look.Notes;
+			bool standalone = Manor.Load() == null && cfg.Toast;
+			if (look.Plan == null) {
+				long offer = look.Offer.Sum(d => d.SlackBytes);
+				if (standalone && offer > 0 && notes.OfferedUtc == null && !DevBuild.Current) {
+					notes.OfferedUtc = look.NowUtc;
+					notes.Save();
+					await Toast.ShowAsync($"Your Dev Drives hold {Format.Bytes(offer)} they don't use",
+						"Windows never gives it back by itself. Heiward can, at your next restart: turn it on from its Drives tab.", ReviewServer.PageUrl(cfg.Port));
+				}
+				return;
+			}
+			bool due = look.Missing
+				|| (!look.Armed && look.Worth.Count > 0 && look.WaitsUntilUtc == null)
+				|| (look.Armed && look.Worth.Count == 0);
+			if (due && (look.Missing || notes.AskedUtc is not { } asked || look.NowUtc - asked >= AskEvery || asked > look.NowUtc)) {
+				notes.AskedUtc = look.NowUtc;
+				notes.Save();
+				string? error = await AskReadyAsync(look.Plan, ct);
+				AgentPaths.AppendLog(error == null ? "Dev Drives: asked the job to get ready" : "Dev Drives: couldn't ask the job to get ready: " + error);
+			}
+			if (standalone && look.LastRun is { EndedUtc: { } ended } run && run.Outcome != "waited" && (notes.ToldRunUtc == null || ended > notes.ToldRunUtc)) {
+				notes.ToldRunUtc = ended;
+				notes.Save();
+				if (look.NowUtc - ended < TimeSpan.FromDays(2) && Told(run) is var (title, body))
+					await Toast.ShowAsync(title, body, ReviewServer.PageUrl(cfg.Port));
+			}
+		}
+
+		/// <summary>A run's notification: what it won back, or why it couldn't; null for a run with nothing to say.</summary>
+		internal static (string Title, string Body)? Told(DevDrivesRun run) => run.Outcome switch {
+			"done" when run.WonBytes > 0 => ($"Won back {Format.Bytes(run.WonBytes)} from your Dev Drives", $"At the restart, in {Math.Max(1, Math.Round(run.Seconds))} seconds. Your drives are where they were."),
+			"failed" => ("Couldn't win back space from your Dev Drives", run.Why + " Your drives are as they were."),
+			"stopped" when run.WonBytes == 0 => ("Dev Drives: tried again at the next restart", run.Why),
+			_ => null,
+		};
+
+		/// <summary>Starts "Get ready" (schtasks /Run): null when it started, else why not.</summary>
+		static async Task<string?> AskReadyAsync(DevDrivesPlan plan, CancellationToken ct) {
+			try {
+				var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+				psi.ArgumentList.Add("/Run");
+				psi.ArgumentList.Add("/TN");
+				psi.ArgumentList.Add(plan.Tasks.Ready);
+				using Process p = Process.Start(psi)!;
+				string err = await p.StandardError.ReadToEndAsync(ct);
+				await p.WaitForExitAsync(ct);
+				return p.ExitCode == 0 ? null : err.Trim() is { Length: > 0 } e ? e : "exit " + p.ExitCode;
+			}
+			catch (Exception e) when (e is Win32Exception or InvalidOperationException or IOException) { return e.Message; }
+		}
+
+		// ---------------------------------------------------------------- turning it on and off
+
+		static readonly object pendingLock = new();
+		static (string What, Process Process)? pending;
+
+		/// <summary>"on" or "off" while the page's request waits for the Windows prompt and the setup; else null.</summary>
+		public static string? Pending() {
+			lock (pendingLock) {
+				if (pending is not { } p) return null;
+				bool exited;
+				int code = 0;
+				try { exited = p.Process.HasExited; if (exited) code = p.Process.ExitCode; }
+				catch (InvalidOperationException) { exited = true; }
+				if (!exited) return p.What;
+				pending = null;
+				measured = null;
+				p.Process.Dispose();
+				Noted(code == 0 ? null : $"Turning it {p.What} didn't work. Nothing else changed.");
+				AgentPaths.AppendLog($"Dev Drives: turning it {p.What} {(code == 0 ? "done" : "failed: exit " + code)}");
+				return null;
+			}
+		}
+
+		/// <summary>
+		/// The page's Turn on or Turn off: starts <c>hei devdrives --on</c> (with this account and the disks the card shows)
+		/// or <c>--off</c> as administrator, which Windows asks the person about. Null when it started, else why not.
+		/// </summary>
+		public static string? Start(bool on) {
+			lock (pendingLock) {
+				if (pending != null && Pending() != null) return "Heiward is turning it " + pending.Value.What + " already.";
+				var args = new List<string> { "devdrives", on ? "--on" : "--off" };
+				if (on) {
+					Look look = Now();
+					var disks = look.Offer.Count > 0 ? look.Offer : look.Disks.Where(d => d.SlackBytes >= look.Rules.MinDiskBytes).ToList();
+					if (disks.Count == 0) return "No Dev Drive holds enough it doesn't use to be worth it now.";
+					if (WindowsIdentity.GetCurrent().User?.Value is { } sid) { args.Add("--user"); args.Add(sid); }
+					foreach (VirtualDisk d in disks) { args.Add("--disk"); args.Add(d.File); }
+				}
+				try {
+					var psi = new ProcessStartInfo(Environment.ProcessPath ?? "hei.exe") { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
+					foreach (string a in args) psi.ArgumentList.Add(a);
+					Process? p = Process.Start(psi);
+					if (p == null) return "Windows didn't start it.";
+					pending = (on ? "on" : "off", p);
+					return null;
+				}
+				catch (Win32Exception e) when (e.NativeErrorCode == 1223) { return "Windows asked for permission, and it wasn't given: nothing changed."; }
+				catch (Exception e) when (e is Win32Exception or InvalidOperationException) { return e.Message; }
+			}
+		}
+
+		static bool Elevated() {
+			using var me = WindowsIdentity.GetCurrent();
+			return new WindowsPrincipal(me).IsInRole(WindowsBuiltInRole.Administrator);
+		}
+
+		static readonly Regex UserSid = new(@"^S-1-5-21-\d+(-\d+)+$", RegexOptions.CultureInvariant);
+
+		/// <summary>
+		/// <c>hei devdrives --on</c>, as administrator: writes the job's files (from hei.exe's own resources) and plan into
+		/// <see cref="Folder"/>, then runs compact.ps1's SetUp, which registers its tasks and arms the next restart when
+		/// enough can come back. Only for <paramref name="files"/> attached now as expandable virtual disks. 0 when done.
+		/// </summary>
+		public static int TurnOn(IReadOnlyList<string> files, IReadOnlyList<string> users, Action<string> say) {
+			if (!Elevated()) { say("Turning it on needs administrator rights: Heiward's page asks Windows for them."); return 2; }
+			var attached = Measure();
+			// The disks named, and only those (each attached now); every one worth it only when none is named.
+			var disks = files.Count > 0
+				? files.Select(f => attached.FirstOrDefault(d => d.File.Equals(f, StringComparison.OrdinalIgnoreCase))).OfType<VirtualDisk>().Select(d => d.File).Distinct().ToList()
+				: Worth(attached, new DevDrivesPlan()).Select(d => d.File).ToList();
+			if (files.Count > 0 && disks.Count < files.Count) { say("Not attached now as an expandable virtual disk: " + string.Join(", ", files.Where(f => !disks.Contains(f, StringComparer.OrdinalIgnoreCase)))); return 1; }
+			if (disks.Count == 0) { say("No expandable virtual disk is attached that holds enough it doesn't use."); return 1; }
+			try {
+				string parent = Path.GetDirectoryName(Folder)!;
+				foreach (string dir in new[] { parent, Folder }) {
+					if (Directory.Exists(dir) && (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) { say($"{dir} is a link: Heiward won't put the job there."); return 1; }
+					Directory.CreateDirectory(dir);
+				}
+				foreach (string name in new[] { "VhdNative.cs", "compact.ps1" }) File.WriteAllBytes(Path.Combine(Folder, name), Resource(name));
+				DevDrivesPlan plan = Read<DevDrivesPlan>("plan.json") ?? new DevDrivesPlan();
+				plan.Disks = plan.Disks.Concat(disks).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+				plan.Users = plan.Users.Concat(users.Where(u => UserSid.IsMatch(u))).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+				var exes = new List<string> { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Heiward", "hei.exe") };
+				if (Environment.ProcessPath is { } self && !DevBuild.Current) exes.Add(self);
+				plan.Heiward = plan.Heiward.Concat(exes).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+				plan.SetUpUtc = DateTime.UtcNow;
+				File.WriteAllText(Path.Combine(Folder, "plan.json"), JsonSerializer.Serialize(plan, AgentConfig.Json));
+			}
+			catch (Exception e) when (e is IOException or UnauthorizedAccessException) { say("Couldn't write the job's files: " + e.Message); return 1; }
+			int rc = RunScript("SetUp", say);
+			if (rc == 0) say($"Turned on for {string.Join(", ", disks)}.");
+			return rc;
+		}
+
+		/// <summary><c>hei devdrives --off</c>, as administrator: compact.ps1's Remove puts back anything a run left, removes its tasks and its folder.</summary>
+		public static int TurnOff(Action<string> say) {
+			if (!Elevated()) { say("Turning it off needs administrator rights: Heiward's page asks Windows for them."); return 2; }
+			if (!File.Exists(Path.Combine(Folder, "compact.ps1"))) {
+				// No script to do it: the tasks alone, if any were left.
+				foreach (string task in new[] { RestartTask, ReadyTask }) Schtasks("/Delete", "/TN", task, "/F");
+				say("It was off.");
+				return 0;
+			}
+			int rc = RunScript("Remove", say);
+			if (rc == 0) say("Turned off.");
+			return rc;
+		}
+
+		static int RunScript(string mode, Action<string> say) {
+			try {
+				var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe")) { UseShellExecute = false, CreateNoWindow = true };
+				foreach (string a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", Path.Combine(Folder, "compact.ps1"), "-Mode", mode }) psi.ArgumentList.Add(a);
+				using Process p = Process.Start(psi)!;
+				if (!p.WaitForExit(TimeSpan.FromMinutes(10))) { p.Kill(); say("The job's setup took over 10 minutes: stopped."); return 1; }
+				if (p.ExitCode != 0) say("The job's setup failed: see " + Path.Combine(Folder, "log.txt"));
+				return p.ExitCode;
+			}
+			catch (Exception e) when (e is Win32Exception or InvalidOperationException) { say("Couldn't run the job's setup: " + e.Message); return 1; }
+		}
+
+		static void Schtasks(params string[] args) {
+			try {
+				var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+				foreach (string a in args) psi.ArgumentList.Add(a);
+				using Process p = Process.Start(psi)!;
+				p.WaitForExit(30_000);
+			}
+			catch (Exception e) when (e is Win32Exception or InvalidOperationException) { }
+		}
+
+		/// <summary>One of the job's files, as hei.exe carries it (HEI.Agent.csproj embeds DevDrives\VhdNative.cs and compact.ps1).</summary>
+		internal static byte[] Resource(string name) {
+			using Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("DevDrives/" + name)
+				?? throw new InvalidOperationException($"This build of Heiward has no {name}.");
+			using var bytes = new MemoryStream();
+			s.CopyTo(bytes);
+			return bytes.ToArray();
+		}
+
+		/// <summary>The page's request is done: its result for the page (an error kept a day, or cleared).</summary>
+		public static void Noted(string? error) {
+			DevDrivesNotes notes = DevDrivesNotes.Load();
+			notes.Error = error;
+			notes.ErrorUtc = error == null ? null : DateTime.UtcNow;
+			notes.Save();
+		}
+	}
+}

@@ -39,6 +39,8 @@
 
   <ItemGroup>
     <EmbeddedResource Include="wwwroot\**" LogicalName="wwwroot/%(RecursiveDir)%(Filename)%(Extension)" />
+    <!-- The Dev Drives job's files (DevDrives.cs), written into Program Files when it's turned on. VhdNative.cs is compiled in too. -->
+    <EmbeddedResource Include="DevDrives\VhdNative.cs;DevDrives\compact.ps1" LogicalName="DevDrives/%(Filename)%(Extension)" Type="Non-Resx" WithCulture="false" />
   </ItemGroup>
 
   <!-- The GNU AGPL's text and the third-party notices (tools\notices.ps1 writes them), kept with every copy: in hei.exe
