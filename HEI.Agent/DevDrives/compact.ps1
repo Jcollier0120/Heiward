@@ -300,6 +300,8 @@ function Repair($plan) {
 # takes the free space for an instant, never written, and the file system trims it. Windows' retrim is the fallback.
 function Trim-Free($d) {
 	foreach ($v in $d.Volumes) {
+		$f = [HeiVhd.Native]::Flush($v.Guid)
+		if ($f -ne 0) { Log "flushing $($v.Guid): $([HeiVhd.VirtualDiskFile]::Message($f))" }
 		$e = 0
 		$t = [Diagnostics.Stopwatch]::StartNew()
 		$trimmed = 0L
@@ -329,10 +331,25 @@ function Compact-Disk($plan, $d) {
 	$volumes = Volumes-Of $d
 	Log "compacting $($d.File): $([math]::Round($d.FileBytes / 1GB, 2)) GB, $([math]::Round($d.SlackBytes / 1GB, 2)) GB more than its volumes use"
 
+	# Only a volume nothing has a file open on is worked on: else the disk is left as it is. Dismounted here, it's
+	# mounted afresh at once, and ReFS gives up what it deleted lazily (a big file's space) for the trim.
+	foreach ($v in $volumes) {
+		$h = $null
+		for ($try = 0; $try -lt 10 -and -not $h; $try++) {
+			$h = [HeiVhd.Native]::LockAndDismount($v.guid)
+			if (-not $h) { Start-Sleep -Seconds 3 }
+		}
+		if (-not $h) {
+			Log "$($v.guid) is in use: $($d.File) left as it is"
+			return Result $d 'skipped' 'Something was using the drive, so it was left as it was.' $d.FileBytes $t0
+		}
+		$h.Dispose()
+	}
+
 	Trim-Free $d
 	if (Test-SignedIn) { return Result $d 'stopped' 'Someone signed in before it began.' $d.FileBytes $t0 }
 
-	# Only a volume nothing has a file open on is detached: else the disk is left as it is.
+	# Detached only while it's locked, so nothing opens a file on it in between.
 	$locks = @()
 	foreach ($v in $volumes) {
 		$h = $null

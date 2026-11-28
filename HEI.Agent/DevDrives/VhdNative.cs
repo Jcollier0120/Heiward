@@ -372,6 +372,20 @@ namespace HeiVhd {
 			return CreateFileW(NoSlash(guid), GenericRead, ShareRead | ShareWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
 		}
 
+		[DllImport("kernel32.dll", SetLastError = true)]
+		static extern bool FlushFileBuffers(SafeFileHandle file);
+
+		/// <summary>
+		/// Has the volume's file system write out everything it holds (ReFS: a checkpoint). ReFS reuses, and trims, what a
+		/// deleted file held only from its next checkpoint on. The Win32 error, 0 when it worked.
+		/// </summary>
+		public static int Flush(string guid) {
+			using (SafeFileHandle h = CreateFileW(NoSlash(guid), GenericRead | GenericWrite, ShareRead | ShareWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero)) {
+				if (h.IsInvalid) return Marshal.GetLastWin32Error();
+				return FlushFileBuffers(h) ? 0 : Marshal.GetLastWin32Error();
+			}
+		}
+
 		/// <summary>Locks and dismounts (<see cref="Lock"/>, <see cref="Dismount"/>); null when either was refused.</summary>
 		public static SafeFileHandle LockAndDismount(string guid) {
 			SafeFileHandle h = Lock(guid);
