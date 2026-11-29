@@ -35,6 +35,7 @@ namespace HEI.Agent {
 		bool? GameMode = null, bool? AutoUpdate = null);
 	/// <param name="Minutes">How long; null: until the user resumes.</param>
 	sealed record PauseRequest(int? Minutes);
+	sealed record DevDrivesRequest(bool On);
 	sealed record FolderOverrideRequest(string Path, bool Include, string? RemoveRule);
 	/// <param name="OnRequest">Scanned only when asked (<see cref="AgentConfig.OnRequestDrives"/>), or automatically again.</param>
 	sealed record DriveRequest(string Root, bool OnRequest = false);
@@ -176,7 +177,7 @@ namespace HEI.Agent {
 			// above, and no CORS, so another web page can't read it.
 			app.MapGet("/api/disk", (HttpContext ctx) => {
 				ctx.Response.Headers.CacheControl = "no-store";
-				return Results.Json(DiskWatch.Answer(DiskReading.Load(), DiskWatch.Drives()));
+				return Results.Json(DiskWatch.Answer(DiskReading.Load(), DiskWatch.Drives(), DevDrives.Now()));
 			});
 			// Heiward's eye for pictures, lent to another agent on this PC (Chamberlain, finding duplicate documents): are these
 			// two sets of pictures the same pictures? Behind the token like every POST; 503 with Retry-After while the model is
@@ -541,6 +542,13 @@ namespace HEI.Agent {
 				if (AgentScanner.IsRunning()) ScanStop.Request();
 				return Results.Json(AgentView(cfg), AgentConfig.Json);
 			});
+			// The Dev Drives card's Turn on and Turn off (DevDrives): hei devdrives as administrator, which Windows asks the
+			// person about. The page follows it in /api/state's devDrives.pending.
+			app.MapPost("/api/devdrives", (DevDrivesRequest request) => {
+				if (DevDrives.Start(request.On) is string error) return Results.Conflict(new { error });
+				AgentPaths.AppendLog($"Dev Drives: turning it {(request.On ? "on" : "off")} from the review page");
+				return Results.Accepted();
+			});
 			app.MapPost("/api/agent/resume", () => {
 				AgentPause.Resume();
 				return Results.Json(AgentView(cfg), AgentConfig.Json);
@@ -612,6 +620,8 @@ namespace HEI.Agent {
 			}
 			AgentPaths.AppendLog($"review page up on port {port}");
 			_ = DiskWatch.RunAsync(app.Lifetime.ApplicationStopping);
+			// The Dev Drives job, once it's turned on: asked to get ready when it should, and its results told (DevDrives).
+			_ = DevDrives.RunAsync(cfg, app.Lifetime.ApplicationStopping);
 			// The drives' change journals, read between scans so the next one needn't walk a drive whose journal moved on.
 			_ = JournalKeeper.RunAsync(ScanBusy, app.Lifetime.ApplicationStopping);
 			// The copy from GitHub keeps itself up to date, once a day, never during a scan (SelfUpdate).
@@ -950,6 +960,8 @@ namespace HEI.Agent {
 				auto = AutoView(report, devReport, decisions, gameReport),
 				drives,
 				glance,
+				// The Dev Drives' files and the job that wins back what they hold beyond what they use (DevDrives); null on a PC without.
+				devDrives = DevDrives.View(DevDrives.Pending(), () => DevDrives.Now(), devMode.On, manor != null),
 				hotspots = ExplorerView.Hotspots(pending, 6),
 				scan = ScanView(),
 				// Another of the person's PCs scanning this one, or this one scanning another's (Estate.ScanForOthers); null without the Estate.

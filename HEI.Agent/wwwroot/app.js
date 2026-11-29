@@ -998,6 +998,7 @@ function renderHome(s) {
   showTab(homeTab);
 
   renderGlance(g);
+  renderDevDrives(s.devDrives);
   renderTypes(g);
   const drives = $('drives');
   drives.replaceChildren(...s.drives.map(driveCard));
@@ -1335,6 +1336,85 @@ function renderGlance(g) {
   notes.append(list);
 
   box.replaceChildren(head, stats, bar, legend, note, notes);
+}
+
+const shortDate = (iso) => new Date(iso).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+
+/**
+ * Under At a glance: each Dev Drive's file (an expandable virtual disk), how much more it holds on its drive than the
+ * Dev Drive uses, and the job that wins that back at a restart: its card while it's off, its next and last run once
+ * it's on. Nothing on a PC without such disks.
+ */
+function renderDevDrives(d) {
+  const box = $('devdrives');
+  box.classList.toggle('hidden', !d);
+  if (!d) { box.replaceChildren(); return; }
+  const parts = [el('div', 'glance-sub', 'Dev Drives')];
+
+  const list = el('ul', 'glance-list');
+  for (const disk of d.disks) {
+    const li = el('li');
+    if (disk.file) li.title = disk.file;
+    const host = disk.host ? disk.host.replace(/\\$/, '') : 'its drive';
+    li.append(el('b', null, disk.name + ': '),
+      disk.slackBytes >= 2 ** 30 ? el('span', 'good-text', bytes(disk.slackBytes) + ' could come back.') : el('span', 'muted', 'nothing much to win back.'),
+      el('span', 'muted', ' It uses ' + bytes(disk.usedBytes) + ' of its ' + bytes(disk.fileBytes) + ' file (on ' + host + ').' +
+        (d.on && !disk.approved ? ' Not one Heiward compacts.' : '')));
+    list.append(li);
+  }
+  parts.push(list);
+
+  const told = d.manor ? 'If something goes wrong, the staff tell you on Manor\'s page.' : 'Heiward tells you how it went.';
+  const turn = (on, label, cls) => {
+    const b = el('button', cls, label);
+    b.disabled = !!d.pending;
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      try { await post('/api/devdrives', { on }); showError(''); } catch (e) { showError(e.message); b.disabled = false; return; }
+      refresh(true);
+    });
+    return b;
+  };
+
+  if (d.pending) {
+    parts.push(el('p', 'small', 'Turning it ' + d.pending + ': Windows asks for your permission first.'));
+  } else if (!d.on) {
+    if (d.worthBytes > 0) {
+      const card = el('div', 'devdrives-card');
+      card.append(el('div', 'devdrives-offer', 'Win back up to ' + bytes(d.worthBytes) + ' from your Dev Drives at the next restart'));
+      card.append(el('p', 'small', 'Windows never gives this space back by itself. Once you turn this on, Heiward does it at a restart, before you sign in: ' +
+        'each Dev Drive is compacted and put back where it was, in a minute or two, and again whenever ' + bytes(d.thresholds.worthBytes) +
+        ' or more could come back (at most every ' + d.thresholds.everyDays + ' days). Use Restart, not Shut down. ' + told));
+      const row = el('div', 'devdrives-actions');
+      row.append(turn(true, 'Turn on', 'btn'), el('span', 'muted small', 'Windows asks once for permission.'));
+      card.append(row);
+      parts.push(card);
+    } else {
+      parts.push(el('p', 'muted small', 'Not enough to win back to be worth a restart: Heiward offers it once ' + bytes(d.thresholds.worthBytes) + ' could come back.'));
+    }
+  } else {
+    const st = el('ul', 'glance-list');
+    if (d.running) st.append(el('li', null, 'Working on your Dev Drives now, or putting one back.'));
+    else if (d.armed) st.append(el('li', null, 'Next: at the next restart, up to ' + bytes(d.armedBytes || d.worthBytes) + '. Use Restart, not Shut down.'));
+    else if (d.waitsUntilUtc) st.append(el('li', 'muted', 'Next: from ' + shortDate(d.waitsUntilUtc) + ', when enough can come back.'));
+    else if (d.worthBytes > 0) st.append(el('li', null, 'Next: at a restart soon. Heiward gets it ready within the hour (up to ' + bytes(d.worthBytes) + ').'));
+    else st.append(el('li', 'muted', 'Next: once ' + bytes(d.thresholds.worthBytes) + ' or more could come back. Heiward looks every day.'));
+    const r = d.lastRun;
+    if (r && r.endedUtc) {
+      const when = 'Last time (' + shortDate(r.endedUtc) + '): ';
+      if (r.outcome === 'done' && r.wonBytes > 0) st.append(el('li', null, when + 'won back ' + bytes(r.wonBytes) + ' in ' + Math.max(1, Math.round(r.seconds)) + ' s.'));
+      else if (r.outcome === 'failed') st.append(el('li', 'warn-line', when + r.why + ' Your drives are as they were.'));
+      else st.append(el('li', 'muted', when + (r.why || 'nothing to win back.')));
+      for (const x of r.disks.filter((x) => x.outcome !== 'done')) st.append(el('li', 'muted small', x.name + ': ' + x.why));
+    }
+    if (d.wonBytes > (r ? r.wonBytes : 0)) st.append(el('li', 'muted', bytes(d.wonBytes) + ' won back so far.'));
+    parts.push(st);
+    const row = el('div', 'devdrives-actions');
+    row.append(el('span', 'muted small', told), turn(false, 'Turn off', 'link'));
+    parts.push(row);
+  }
+  if (d.error) parts.push(el('p', 'warn-line small', d.error));
+  box.replaceChildren(...parts);
 }
 
 /** The Duplicates tab's first part: the photos and videos the last scan found, by file type, each type's share. */

@@ -279,6 +279,19 @@ The home page's **At a glance** has a **Games** slice: the installed games and w
 
 **With Manor:** game mode is Heiward's own switch for now. The seam for Manor is there, as for [Developer options](#developer-mode): with Manor installed and its `settings.json` saying `"gameMode": true` or `false`, that decides instead, Settings shows which way with a link in place of the switch, and Heiward's own `gameMode` waits, kept as you left it. Manor doesn't write it yet; a hire for gaming can also set Heiward's own `"gameMode": "on"` in its first settings.
 
+## Dev Drives
+
+A Dev Drive kept in an expandable virtual disk file (a `.vhdx` on another drive, as Windows' Dev Drive setup makes it) grows as it fills, and Windows never shrinks the file when things are deleted inside: the file can hold tens of gigabytes more than the drive uses. Heiward shows each such file under the Drives tab's **At a glance**: what the drive uses, the file's size on its host drive, and how much could come back. It measures without administrator rights, at the moment it's asked; a PC without such disks shows nothing.
+
+When 10 GB or more could come back from the files on one drive (4 GB when that drive is under 15% free), a card offers **Win back up to … from your Dev Drives at the next restart**. Nothing happens until you press **Turn on**, and Windows asks once for permission. Heiward then sets up a job in `%ProgramFiles%\Heiward\Dev Drives`, which only administrators can change, and two tasks in Task Scheduler's `\Heiward\Dev Drives` folder, run as SYSTEM:
+
+- **Get ready**, once a day (Heiward's page also starts it, the only thing your account may do with it): when enough could come back and the last run was at least 3 days ago, it arms the next restart. It also puts back anything a run left undone.
+- **At the next restart**, at the restart, before anyone signs in, and then it removes itself. For each drive you said yes to, biggest first: it has the file system trim the drive's free space (a file takes the free space for an instant, never written, and is trimmed and gone), detaches the drive, compacts its file read-only, and attaches it again as Windows had it, with the same volume at the same letters and folders. A minute or two in all. A drive something has a file open on is left as it is.
+
+It never leaves a drive missing when you sign in: someone signing in stops it, and the drive is attached first. On any failure the drive is attached again as it was. Its entry in Windows' list of drives to attach at boot (`AutoAttachVirtualDisks`) is backed up first and checked after. Someone already signed in at the restart (Windows set to sign you in by itself after an update, say) makes it wait for the next one, three times at most. Use **Restart**, not **Shut down**: with Fast startup, a shutdown doesn't start Windows afresh, and the job doesn't run.
+
+The card then says when the next run is, what the last one won back and how long it took; without Manor a notification says so too. At a manor, a failed run goes to the staff through `GET /api/disk`'s warnings instead. **Turn off** removes the tasks and the folder. Removing Heiward removes the job too, at its next run. `hei devdrives` shows the same in a terminal (`--on`, `--off` and `--arm` do what the card does).
+
 ## Sharing the NPU
 
 Other NPU tools on this PC can use the NPU at the same time. Heiward takes turns with the ones that use the same machine-wide lock, `%USERPROFILE%\.npu-agent\locks\npu`, whenever `%USERPROFILE%\.npu-agent` exists. (The folder name is historical, kept so every tool still finds the lock.) They wait their turn in the NPU queue they share (`npu.queue` next to the lock):
@@ -343,6 +356,7 @@ hei dev [--scan]    developer mode: build outputs, worktrees, caches, emulators,
 hei dev --prune-branches <repo>   delete local branches merged into the remote's main/master (not at a manor with Reeve)
 hei games [--scan]  game mode: installed games, leftovers, download caches, shader caches, crash dumps
 hei auto            automatic cleanup: what's due and when  [--duplicates on|off] [--developer on|off] [--games on|off] [--after-days N]
+hei devdrives       Dev Drives' files: what could come back, and the job that wins it back at a restart  [--on] [--off] [--arm]
 hei setup           get FFmpeg and the AI components  [--reuse-from <folder>]
 hei install         [--dry-run] [--yes] [--device npu|gpu|cpu] [--gpu <number|name|default>] [--on-demand] [--scan-speed background|full|auto] [--no-browser] [--remove-github-copy] [--reuse-from <folder>]
 hei uninstall       [--purge] [--dry-run]
@@ -407,7 +421,13 @@ Heiward measures the PC's disks for the whole manor, so the other agents ask it 
     { "name": "gradle", "path": "C:\\Users\\me\\.gradle", "bytes": 7516192768, "files": 1234, "grewBytes": 6442450944, "sameAs": null },
     { "name": "npm-cache", "path": "C:\\Users\\me\\AppData\\Local\\npm-cache", "bytes": 1073741824, "files": 99, "grewBytes": null, "sameAs": null }
   ],
-  "cachesBytes": 8589934592
+  "cachesBytes": 8589934592,
+  "virtualDisks": [
+    { "file": "C:\\Dev Data.vhdx", "name": "E: Dev Data", "letters": ["E:\\"], "label": "Dev Data", "devDrive": true, "host": "C:\\",
+      "fileBytes": 79886548992, "maxBytes": 80530636800, "usedBytes": 54871662592, "slackBytes": 25014886400, "growBytes": 644087808,
+      "hostFreeBytes": 20186705920, "beyondHostBytes": 0 }
+  ],
+  "winBack": { "on": false, "worthBytes": 25014886400, "armed": false, "armedBytes": null, "waitsUntilUtc": null, "lastRun": null }
 }
 ```
 
@@ -417,11 +437,15 @@ Heiward measures the PC's disks for the whole manor, so the other agents ask it 
 | `previousAt` | The reading before, which `grewBytes` compares with; `null` for the first |
 | `everyMinutes` | How often the caches are measured: 1440, once a day |
 | `status` | `"alert"` when a drive is below `alertPercentFree`; `"warn"` when one is below `warnPercentFree`, or a cache grew more than `cacheGrowthBytes` since the reading before; else `"ok"`. The thresholds are those Reeve's disk-caches job had: 10%, 15% and 5 GB |
-| `warnings` | One line for each of those, drives first |
+| `warnings` | One line for each of those, drives first, then the Dev Drives job's (below) |
 | `drives` | Every fixed drive that's ready, as it is at the request: `root` (`C:\`), `label`, `totalBytes`, `freeBytes` (free to this user), `percentFree` (one decimal) and `level` (`ok`, `warn` or `alert`, by the thresholds) |
 | `caches` | The caches that exist, with `bytes` and `files` (links aren't followed, so nothing is counted twice), and `grewBytes` since the reading before (less than 0 when it shrank; `null` when that reading didn't have it). By the names Reeve's job used: `foundry` (`~\.foundry`), `geniex-cache` (`~\.cache\geniex`), `reeve` (`~\.reeve`), `gradle` (`~\.gradle`), `npm-cache` (`npm_config_cache`, else `%LOCALAPPDATA%\npm-cache`), `pnpm` (`%LOCALAPPDATA%\pnpm`), `android-sdk` (`%LOCALAPPDATA%\Android\Sdk`); and `nuget` (`~\.nuget\packages`) and `pip` (`%LOCALAPPDATA%\pip\Cache`). Where the Claude app is installed, `npm-cache`, `pnpm` and `android-sdk` are also measured in its package's `LocalCache\Local`, as `npm-cache (Claude package)` and so on: AppData writes made from a Claude session land there. |
 | `sameAs` | For a Claude package copy that shows exactly the same files as the cache it's named after (a reading from a process whose AppData is redirected there): that cache's name. It isn't counted twice |
 | `cachesBytes` | All the caches together, each counted once |
+| `virtualDisks` | Every expandable virtual disk attached ([Dev Drives](#dev-drives)), measured at the request (kept a minute), Windows' own boot disk left out; empty on a PC without. `fileBytes`: the file's size on its `host` drive; `usedBytes`: what its volumes use; `slackBytes`: the difference, what a compaction can give back at most; `growBytes`: how much more the file can grow (`maxBytes` is the disk's size); `beyondHostBytes`: how much of that its host drive doesn't have free. Those two are for information only: no warning, alarm or notification comes of them |
+| `winBack` | The [Dev Drives](#dev-drives) job, `null` on a PC without such disks: `on`, `worthBytes` (what a run could win back now: 0 when it isn't worth a restart), `armed` and `armedBytes` (the next restart runs it), `waitsUntilUtc` (a run was less than 3 days ago), `lastRun` (`endedUtc`, `outcome`: `done`, `failed`, `stopped`, `skipped` or `waited`, `why`, `wonBytes`, `seconds`) |
+
+The job's warnings come after the drives' and the caches', and each starts `Dev Drives: `, never a drive's root: one while the job is off and enough could come back, one for a drive it compacts that isn't attached as it was, and one for a failed run (for 4 days). They make `status` `"warn"`.
 
 ### The drives at a glance for Manor: `GET /api/glance`
 

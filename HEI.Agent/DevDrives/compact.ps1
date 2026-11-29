@@ -1,0 +1,652 @@
+# Copyright (C) 2026 Jeremy Collier. Part of Heiward, under the GNU Affero General Public License (see LICENSE).
+#
+# Heiward's Dev Drives job: wins back the space a Dev Drive's (or any expandable virtual disk's) file holds on its
+# host drive beyond what the drive uses. Windows never shrinks those files by itself.
+#
+# Heiward writes this script, VhdNative.cs and plan.json into %ProgramFiles%\Heiward\Dev Drives when the person turns
+# the job on (one Windows prompt), where only administrators and SYSTEM can change them. Everything it runs as SYSTEM
+# is in that folder: it reads nothing a user can write. It compacts only the disks plan.json lists, the ones the
+# person saw on the card and said yes to.
+#
+#   -Mode SetUp    (Heiward's setup, as administrator): registers "Get ready", then arms as below.
+#   -Mode Arm      ("Get ready", as SYSTEM, daily; the person's Heiward may start it, nothing more): puts back anything a run
+#                  left undone, then registers the one-time restart task if enough could come back and the last run
+#                  was long enough ago.
+#   -Mode Boot     (the restart task, as SYSTEM, before anyone signs in): for each disk, biggest first: trim its free
+#                  space while attached, detach it, attach it read-only, compact it, detach it, attach it again as
+#                  Windows had it.
+#                  Removes its own task when done.
+#   -Mode Repair   puts back AutoAttachVirtualDisks entries and attaches approved disks that aren't.
+#   -Mode Remove   (turning it off, as administrator): repairs, then removes both tasks and this folder.
+#   -Mode Measure  prints the attached virtual disks as JSON.
+#
+# Never leaves a drive missing when someone signs in: a sign-in that starts mid-run stops it, and the disk is attached
+# again first. On any failure the disk is attached again read-write and its AutoAttachVirtualDisks entry put back.
+param(
+	[ValidateSet('SetUp', 'Arm', 'Boot', 'Repair', 'Remove', 'Measure')]
+	[string]$Mode = 'Boot',
+	[string]$Folder = $PSScriptRoot,
+	# Tests on scratch disks only: a file whose being there stands for someone signing in, in place of Windows' sessions.
+	[string]$SignInFile = ''
+)
+
+$ErrorActionPreference = 'Stop'
+$AutoAttach = 'HKLM:\SYSTEM\CurrentControlSet\Control\AutoAttachVirtualDisks'
+$PlanFile = Join-Path $Folder 'plan.json'
+$StateFile = Join-Path $Folder 'state.json'
+$RunningFile = Join-Path $Folder 'running.json'
+$BackupFile = Join-Path $Folder 'backup.json'
+$LogFile = Join-Path $Folder 'log.txt'
+$RunsKept = 20
+# Free on each volume while its free space is trimmed (and 2% of it, when more).
+$KeepFreeBytes = 1GB
+
+function Now { (Get-Date).ToUniversalTime() }
+function Iso([datetime]$t) { $t.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+
+function Log([string]$line) {
+	try {
+		if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 1MB) {
+			$keep = Get-Content $LogFile -Tail 2000
+			Set-Content -Path $LogFile -Value $keep -Encoding UTF8
+		}
+		Add-Content -Path $LogFile -Value ("{0} [{1}] {2}" -f (Iso (Now)), $Mode, $line) -Encoding UTF8
+	} catch { }
+}
+
+function Read-Json([string]$path) {
+	if (-not (Test-Path -LiteralPath $path)) { return $null }
+	try { return Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { Log "can't read ${path}: $($_.Exception.Message)"; return $null }
+}
+
+function Write-Json([string]$path, $value) {
+	$tmp = "$path.tmp"
+	[IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $value -Depth 8), (New-Object Text.UTF8Encoding $false))
+	Move-Item -LiteralPath $tmp -Destination $path -Force
+}
+
+function Load-Native {
+	if (-not ('HeiVhd.Disks' -as [type])) { Add-Type -Path (Join-Path $Folder 'VhdNative.cs') -IgnoreWarnings }
+}
+
+function Test-SignedIn {
+	if ($SignInFile) { return (Test-Path -LiteralPath $SignInFile) }
+	return ([HeiVhd.Native]::SignedIn().Count -gt 0)
+}
+
+function Same([string]$a, [string]$b) { return [string]::Equals($a, $b, [StringComparison]::OrdinalIgnoreCase) }
+
+# ---------------------------------------------------------------- the plan and the state
+
+function Load-Plan {
+	$plan = Read-Json $PlanFile
+	if (-not $plan -or -not $plan.disks) { throw "no plan in $Folder" }
+	return $plan
+}
+
+function Load-State {
+	$s = Read-Json $StateFile
+	if (-not $s) { $s = [pscustomobject]@{} }
+	foreach ($name in 'armedUtc', 'armedBytes', 'armedFiles', 'tries', 'lastRunUtc', 'runs') {
+		if (-not ($s.PSObject.Properties.Name -contains $name)) { $s | Add-Member -NotePropertyName $name -NotePropertyValue $null }
+	}
+	if ($null -eq $s.tries) { $s.tries = 0 }
+	if ($null -eq $s.runs) { $s.runs = @() }
+	return $s
+}
+
+function Save-State($s) { Write-Json $StateFile $s }
+
+function Add-Run($s, $run) {
+	$s.runs = @(@($run) + @($s.runs) | Select-Object -First $RunsKept)
+	Save-State $s
+}
+
+# The person's Heiward is gone (uninstalled): nothing is left to show the job's results, so the job goes too.
+function Test-HeiwardGone($plan) {
+	if (-not $plan.heiward) { return $false }
+	foreach ($exe in @($plan.heiward)) { if (Test-Path -LiteralPath $exe) { return $false } }
+	return $true
+}
+
+# ---------------------------------------------------------------- the disks
+
+function Get-Attached { return @([HeiVhd.Disks]::Attached()) }
+
+function Is-Approved($plan, [string]$file) {
+	foreach ($f in @($plan.disks)) { if (Same $f $file) { return $true } }
+	return $false
+}
+
+# The approved disks attached now that are worth compacting: expandable, not Windows' own, with enough slack; and only
+# those on a host drive where together they reach the bar (lower when the host drive is low on space).
+function Get-Worth($plan, $attached) {
+	$fit = @($attached | Where-Object { $_.Expandable -and -not $_.System -and (Is-Approved $plan $_.File) -and $_.SlackBytes -ge [long]$plan.minDiskBytes })
+	$chosen = @()
+	foreach ($group in ($fit | Group-Object HostVolume)) {
+		$d0 = $group.Group[0]
+		$low = $d0.HostTotalBytes -gt 0 -and (100.0 * $d0.HostFreeBytes / $d0.HostTotalBytes) -lt [double]$plan.lowHostPercent
+		$bar = if ($low) { [long]$plan.lowHostWorthBytes } else { [long]$plan.worthBytes }
+		$sum = ($group.Group | Measure-Object SlackBytes -Sum).Sum
+		if ($sum -ge $bar) { $chosen += $group.Group }
+	}
+	return @($chosen | Sort-Object SlackBytes -Descending)
+}
+
+function Describe-Disk($d) {
+	$letters = @()
+	foreach ($v in $d.Volumes) { foreach ($p in $v.Paths) { if ($p.Length -eq 3) { $letters += $p } } }
+	$label = ($d.Volumes | ForEach-Object { $_.Label } | Where-Object { $_ } | Select-Object -First 1)
+	return [pscustomobject]@{ file = $d.File; letters = @($letters); label = [string]$label }
+}
+
+function Volumes-Of($d) {
+	return @($d.Volumes | ForEach-Object { [pscustomobject]@{ guid = $_.Guid; paths = @($_.Paths) } })
+}
+
+# ---------------------------------------------------------------- AutoAttachVirtualDisks
+
+function Read-AutoAttach {
+	$entries = @()
+	if (-not (Test-Path $AutoAttach)) { return $entries }
+	foreach ($key in Get-ChildItem $AutoAttach) {
+		$values = @()
+		foreach ($name in $key.GetValueNames()) {
+			$values += [pscustomobject]@{ name = $name; kind = $key.GetValueKind($name).ToString(); data = $key.GetValue($name, $null, 'DoNotExpandEnvironmentNames') }
+		}
+		$entries += [pscustomobject]@{ key = $key.PSChildName; values = @($values) }
+	}
+	return $entries
+}
+
+function Path-Of($entry) {
+	foreach ($v in @($entry.values)) { if ($v.name -eq 'Path') { return [string]$v.data } }
+	return ''
+}
+
+# Keeps every entry Windows has now, and those of the approved disks it had before (an entry a detach removed stays
+# here to be put back).
+function Backup-AutoAttach($plan) {
+	$now = @(Read-AutoAttach)
+	$old = Read-Json $BackupFile
+	$kept = @($now)
+	if ($old) {
+		foreach ($e in @($old.entries)) {
+			if (-not ($now | Where-Object { $_.key -eq $e.key }) -and (Is-Approved $plan (Path-Of $e))) { $kept += $e }
+		}
+	}
+	Write-Json $BackupFile ([pscustomobject]@{ savedUtc = (Iso (Now)); entries = @($kept) })
+	return $kept
+}
+
+# Puts back the entry of each of <files> (disks a run of this job detached) that's gone or changed: never one the
+# person removed themselves. Returns the files whose entry was put back.
+function Restore-AutoAttach($plan, $files) {
+	$backup = Read-Json $BackupFile
+	$restored = @()
+	if (-not $backup) { return $restored }
+	$now = @(Read-AutoAttach)
+	foreach ($e in @($backup.entries)) {
+		$file = Path-Of $e
+		if (-not (Is-Approved $plan $file)) { continue }
+		if (-not (@($files) | Where-Object { Same $_ $file })) { continue }
+		$have = $now | Where-Object { $_.key -eq $e.key } | Select-Object -First 1
+		if ($have -and (Same (Path-Of $have) $file)) { continue }
+		try {
+			if (-not (Test-Path $AutoAttach)) { New-Item -Path $AutoAttach -Force | Out-Null }
+			$path = Join-Path $AutoAttach $e.key
+			if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
+			foreach ($v in @($e.values)) {
+				New-ItemProperty -Path $path -Name $v.name -Value $v.data -PropertyType $v.kind -Force | Out-Null
+			}
+			Log "put back AutoAttachVirtualDisks\$($e.key) for $file"
+			$restored += $file
+		} catch { Log "couldn't put back AutoAttachVirtualDisks\$($e.key) for ${file}: $($_.Exception.Message)" }
+	}
+	return $restored
+}
+
+# ---------------------------------------------------------------- attaching
+
+# Attaches a disk read-write for good (as Windows had it at boot), unless it's attached already, and waits for its
+# volumes to come back; mounts a drive letter again where Windows didn't. Returns what came back and what didn't.
+function Attach-Again([string]$file, $volumes) {
+	$err = 0
+	$attachedNow = @(Get-Attached | Where-Object { Same $_.File $file })
+	if (-not $attachedNow) {
+		for ($try = 1; $try -le 3; $try++) {
+			$f = [HeiVhd.VirtualDiskFile]::Open($file, [ref]$err)
+			if ($f) {
+				try { $err = $f.Attach([HeiVhd.VirtualDiskFile]::AttachPermanent) } finally { $f.Dispose() }
+				if ($err -eq 0) { break }
+			}
+			Log "attaching $file again failed (try $try): $([HeiVhd.VirtualDiskFile]::Message($err))"
+			Start-Sleep -Seconds (2 * $try)
+		}
+	}
+	$missing = @()
+	$deadline = (Get-Date).AddSeconds(90)
+	foreach ($v in @($volumes)) {
+		while ((-not [HeiVhd.Native]::PathsOf($v.guid).Count -and -not (Test-VolumeAnswers $v.guid)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+		foreach ($p in @($v.paths)) {
+			$deadlineP = (Get-Date).AddSeconds(15)
+			while (-not (Has-Path $v.guid $p) -and (Get-Date) -lt $deadlineP) { Start-Sleep -Milliseconds 500 }
+			if (-not (Has-Path $v.guid $p) -and $p.Length -eq 3) {
+				$rc = [HeiVhd.Native]::MountAt($p, $v.guid)
+				Log "mounted $($v.guid) at $p again: $(if ($rc -eq 0) { 'done' } else { [HeiVhd.VirtualDiskFile]::Message($rc) })"
+			}
+			if (-not (Has-Path $v.guid $p)) { $missing += $p }
+		}
+		if (-not (Test-VolumeAnswers $v.guid)) { $missing += $v.guid }
+	}
+	$ok = (@(Get-Attached | Where-Object { Same $_.File $file }).Count -gt 0) -and $missing.Count -eq 0
+	return [pscustomobject]@{ ok = $ok; missing = @($missing); error = $err }
+}
+
+function Has-Path([string]$guid, [string]$path) {
+	foreach ($p in [HeiVhd.Native]::PathsOf($guid)) { if (Same $p $path) { return $true } }
+	return $false
+}
+
+function Test-VolumeAnswers([string]$guid) {
+	$t = 0L; $f = 0L
+	return [HeiVhd.Native]::Space($guid, [ref]$t, [ref]$f)
+}
+
+function Has-AutoAttach([string]$file) {
+	foreach ($e in @(Read-AutoAttach)) { if (Same (Path-Of $e) $file) { return $true } }
+	return $false
+}
+
+# Approved disks that aren't attached although they should be: the one a run of this job was working on when it
+# stopped (running.json), and those Windows attaches at boot (an AutoAttachVirtualDisks entry). One the person
+# detached themselves, with its entry gone, stays as they left it.
+function Attach-Missing($plan, $ours) {
+	$attached = Get-Attached
+	$running = Read-Json $RunningFile
+	$done = @()
+	foreach ($file in @($plan.disks)) {
+		if ($attached | Where-Object { Same $_.File $file }) { continue }
+		$mine = [bool](@($ours) | Where-Object { Same $_ $file })
+		if (-not $mine -and -not (Has-AutoAttach $file)) { continue }
+		if (-not (Test-Path -LiteralPath $file)) { Log "$file isn't there to attach"; continue }
+		$volumes = @()
+		if ($running -and (Same $running.file $file)) { $volumes = @($running.volumes) }
+		$back = Attach-Again $file $volumes
+		Log "attached $file again: $(if ($back.ok) { 'done' } else { 'missing ' + ($back.missing -join ', ') })"
+		$done += $file
+	}
+	return $done
+}
+
+# Puts back what a run of this job left undone: its disk's AutoAttachVirtualDisks entry, and the disk attached.
+function Repair($plan) {
+	$running = Read-Json $RunningFile
+	$ours = @()
+	if ($running -and $running.file) { $ours += [string]$running.file }
+	$restored = @(Restore-AutoAttach $plan $ours)
+	$attached = @(Attach-Missing $plan $ours)
+	if ($running) {
+		$still = @(Get-Attached | Where-Object { Same $_.File $running.file })
+		if ($still.Count) { Remove-Item -LiteralPath $RunningFile -Force -ErrorAction SilentlyContinue }
+	}
+	return [pscustomobject]@{ restored = $restored; attached = $attached }
+}
+
+# ---------------------------------------------------------------- one disk
+
+# Tells the disk which of its volumes' space holds nothing, in runs large enough for its file to let go of whole
+# blocks. The file system's own trims don't do (ReFS trims in pieces that straddle a virtual disk's blocks): a file
+# takes the free space for an instant, never written, and the file system trims it. Windows' retrim is the fallback.
+function Trim-Free($d) {
+	foreach ($v in $d.Volumes) {
+		$f = [HeiVhd.Native]::Flush($v.Guid)
+		if ($f -ne 0) { Log "flushing $($v.Guid): $([HeiVhd.VirtualDiskFile]::Message($f))" }
+		$e = 0
+		$t = [Diagnostics.Stopwatch]::StartNew()
+		$trimmed = 0L
+		try { $trimmed = [HeiVhd.Native]::TrimFreeSpace($v.Guid, $KeepFreeBytes, [ref]$e) } catch { Log "trimming $($v.Guid) went wrong: $($_.Exception.Message)" }
+		if ($trimmed -gt 0) { Log "trimmed $([math]::Round($trimmed / 1GB, 2)) GB of free space on $($v.Guid) in $([math]::Round($t.Elapsed.TotalSeconds, 1)) s"; continue }
+		Log "the file system didn't trim $($v.Guid)$(if ($e) { ': ' + [HeiVhd.VirtualDiskFile]::Message($e) }): retrimming instead"
+		$target = if ($v.Paths.Count) { $v.Paths[0] } else { $v.Guid }
+		try {
+			$p = Start-Process -FilePath (Join-Path $env:windir 'System32\defrag.exe') -ArgumentList "`"$($target.TrimEnd('\'))`"", '/L' -WindowStyle Hidden -PassThru
+			if (-not $p.WaitForExit(15 * 60 * 1000)) { $p.Kill(); Log "retrim of $target took over 15 minutes: stopped" }
+			else { Log "retrimmed ${target}: exit $($p.ExitCode)" }
+		} catch { Log "retrim of $target failed: $($_.Exception.Message)" }
+	}
+}
+
+function Result($d, [string]$outcome, [string]$why, [long]$after, [datetime]$t0) {
+	$desc = Describe-Disk $d
+	return [pscustomobject]@{
+		file = $d.File; letters = $desc.letters; label = $desc.label
+		beforeBytes = [long]$d.FileBytes; afterBytes = $after; wonBytes = [math]::Max(0L, [long]$d.FileBytes - $after)
+		seconds = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1); outcome = $outcome; why = $why
+	}
+}
+
+function Compact-Disk($plan, $d) {
+	$t0 = Get-Date
+	$volumes = Volumes-Of $d
+	Log "compacting $($d.File): $([math]::Round($d.FileBytes / 1GB, 2)) GB, $([math]::Round($d.SlackBytes / 1GB, 2)) GB more than its volumes use"
+
+	# Only a volume nothing has a file open on is worked on: else the disk is left as it is. Dismounted here, it's
+	# mounted afresh at once, and ReFS gives up what it deleted lazily (a big file's space) for the trim.
+	foreach ($v in $volumes) {
+		$h = $null
+		for ($try = 0; $try -lt 10 -and -not $h; $try++) {
+			$h = [HeiVhd.Native]::LockAndDismount($v.guid)
+			if (-not $h) { Start-Sleep -Seconds 3 }
+		}
+		if (-not $h) {
+			Log "$($v.guid) is in use: $($d.File) left as it is"
+			return Result $d 'skipped' 'Something was using the drive, so it was left as it was.' $d.FileBytes $t0
+		}
+		$h.Dispose()
+	}
+
+	Trim-Free $d
+	if (Test-SignedIn) { return Result $d 'stopped' 'Someone signed in before it began.' $d.FileBytes $t0 }
+
+	# Detached only while it's locked, so nothing opens a file on it in between.
+	$locks = @()
+	foreach ($v in $volumes) {
+		$h = $null
+		for ($try = 0; $try -lt 10 -and -not $h; $try++) {
+			$h = [HeiVhd.Native]::LockAndDismount($v.guid)
+			if (-not $h) { Start-Sleep -Seconds 3 }
+		}
+		if (-not $h) {
+			foreach ($l in $locks) { $l.Dispose() }
+			Log "$($v.guid) is in use: $($d.File) left as it is"
+			return Result $d 'skipped' 'Something was using the drive, so it was left as it was.' $d.FileBytes $t0
+		}
+		$locks += $h
+	}
+
+	$err = 0
+	$f = [HeiVhd.VirtualDiskFile]::Open($d.File, [ref]$err)
+	if (-not $f) {
+		foreach ($l in $locks) { $l.Dispose() }
+		Log "can't open $($d.File): $([HeiVhd.VirtualDiskFile]::Message($err))"
+		return Result $d 'failed' "Windows wouldn't open the drive's file, so it was left as it was." $d.FileBytes $t0
+	}
+
+	$detached = $false
+	$outcome = 'done'; $why = ''
+	try {
+		Write-Json $RunningFile ([pscustomobject]@{ file = $d.File; volumes = $volumes; startedUtc = (Iso (Now)) })
+		$err = $f.Detach()
+		foreach ($l in $locks) { $l.Dispose() }
+		$locks = @()
+		if ($err -ne 0) {
+			Log "detaching $($d.File) failed: $([HeiVhd.VirtualDiskFile]::Message($err))"
+			return Result $d 'failed' "Windows wouldn't let the drive go, so it was left as it was." $d.FileBytes $t0
+		}
+		$detached = $true
+		Log "detached $($d.File)"
+
+		if (Test-SignedIn) { $outcome = 'stopped'; $why = 'Someone signed in, so the drive was put back first.' }
+		else {
+			$err = $f.Attach([HeiVhd.VirtualDiskFile]::AttachReadOnly -bor [HeiVhd.VirtualDiskFile]::AttachNoDriveLetter)
+			if ($err -ne 0) {
+				Log "attaching $($d.File) read-only failed: $([HeiVhd.VirtualDiskFile]::Message($err))"
+				$outcome = 'failed'; $why = "Windows wouldn't open the drive to compact it."
+			}
+			else {
+				Log "attached $($d.File) read-only"
+				$stop = [Func[bool]] { Test-SignedIn }
+				$err = $f.Compact($stop, $null)
+				if ([HeiVhd.VirtualDiskFile]::Stopped($err)) { $outcome = 'stopped'; $why = 'Someone signed in, so it stopped and put the drive back first.'; Log "compaction of $($d.File) stopped: someone signed in" }
+				elseif ($err -ne 0) { $outcome = 'failed'; $why = "Windows couldn't compact the drive's file."; Log "compacting $($d.File) failed: $([HeiVhd.VirtualDiskFile]::Message($err))" }
+				else { Log "compacted $($d.File)" }
+				$e2 = $f.Detach()
+				if ($e2 -ne 0) { Log "detaching $($d.File) after compacting: $([HeiVhd.VirtualDiskFile]::Message($e2))" }
+			}
+		}
+	}
+	catch {
+		Log "compacting $($d.File) went wrong: $($_.Exception.Message)"
+		$outcome = 'failed'; $why = 'Something went wrong, so the drive was put back as it was.'
+	}
+	finally {
+		foreach ($l in $locks) { $l.Dispose() }
+		$f.Dispose()
+		if ($detached) {
+			$back = Attach-Again $d.File $volumes
+			if (-not $back.ok) {
+				Log "after compacting, $($d.File) is back without $($back.missing -join ', ')"
+				$outcome = 'failed'
+				$why = if (@(Get-Attached | Where-Object { Same $_.File $d.File }).Count) { "The drive is back, but not everywhere it was mounted before." } else { "Windows didn't attach the drive again. It attaches it at the next restart." }
+			}
+			else { Log "attached $($d.File) again, its volumes where they were" }
+			$restored = @(Restore-AutoAttach $plan @($d.File))
+			if ($restored.Count) { Log "AutoAttachVirtualDisks put back for $($d.File)" }
+			# Kept while the disk isn't back: the next Get ready, or restart, attaches it again.
+			if (@(Get-Attached | Where-Object { Same $_.File $d.File }).Count) { Remove-Item -LiteralPath $RunningFile -Force -ErrorAction SilentlyContinue }
+		}
+		else { Remove-Item -LiteralPath $RunningFile -Force -ErrorAction SilentlyContinue }
+	}
+	$after = [HeiVhd.Native]::SizeOnDisk($d.File)
+	if ($after -le 0) { $after = $d.FileBytes }
+	$r = Result $d $outcome $why $after $t0
+	Log "$($d.File): $outcome, $([math]::Round($r.wonBytes / 1GB, 2)) GB won back in $($r.seconds) s"
+	return $r
+}
+
+# ---------------------------------------------------------------- the tasks
+
+function Task-Xml([string]$description, [string]$trigger, [string]$mode, [string]$sddl, [string]$limit, [bool]$whenAvailable = $false) {
+	$ps = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+	$script = Join-Path $Folder 'compact.ps1'
+	$e = { param($s) [Security.SecurityElement]::Escape($s) }
+	return @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Author>Heiward</Author><Description>$(& $e $description)</Description><SecurityDescriptor>$sddl</SecurityDescriptor></RegistrationInfo>
+  <Triggers>$trigger</Triggers>
+  <Principals><Principal id="System"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <StartWhenAvailable>$(if ($whenAvailable) { 'true' } else { 'false' })</StartWhenAvailable>
+    <ExecutionTimeLimit>$limit</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="System">
+    <Exec>
+      <Command>$(& $e $ps)</Command>
+      <Arguments>$(& $e "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`" -Mode $mode")</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+}
+
+# SYSTEM and administrators may do anything with the tasks; the person's account may read them, and start "Get ready".
+function Sddl($plan, [string]$userRights) {
+	$users = ''
+	foreach ($sid in @($plan.users)) { if ($sid -match '^S-1-5-21-[\d-]+$') { $users += "(A;;$userRights;;;$sid)" } }
+	return "D:P(A;;FA;;;SY)(A;;FA;;;BA)$users"
+}
+
+# schtasks.exe, its output as text and its exit code (what it writes to stderr isn't an error of this script's).
+function Schtasks {
+	$ErrorActionPreference = 'Continue'
+	$out = (& (Join-Path $env:windir 'System32\schtasks.exe') @args 2>&1 | ForEach-Object { "$_" }) -join ' '
+	return [pscustomobject]@{ code = $LASTEXITCODE; text = $out }
+}
+
+function Register-Task([string]$name, [string]$xml) {
+	$file = Join-Path $Folder ("task-" + [guid]::NewGuid().ToString('N') + '.xml')
+	[IO.File]::WriteAllText($file, $xml, [Text.Encoding]::Unicode)
+	try {
+		$r = Schtasks /Create /TN $name /XML $file /F
+		if ($r.code -ne 0) { throw "Task Scheduler refused ${name}: $($r.text)" }
+	} finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+}
+
+function Task-Exists([string]$name) {
+	return (Schtasks /Query /TN $name).code -eq 0
+}
+
+function Remove-Task([string]$name) {
+	if (Task-Exists $name) { Schtasks /Delete /TN $name /F | Out-Null; Log "removed task $name" }
+}
+
+function Arm-Restart($plan, $s, $worth) {
+	$xml = Task-Xml 'Heiward: wins back the space your Dev Drives files hold beyond what they use, once, at this restart, before anyone signs in. Removes itself.' `
+		'<BootTrigger><Enabled>true</Enabled></BootTrigger>' 'Boot' (Sddl $plan 'FR') 'PT3H'
+	Register-Task $plan.tasks.restart $xml
+	$s.armedUtc = Iso (Now)
+	$s.armedBytes = [long](($worth | Measure-Object SlackBytes -Sum).Sum)
+	$s.armedFiles = @($worth | ForEach-Object { $_.File })
+	$s.tries = 0
+	Save-State $s
+	Log "armed for the next restart: $([math]::Round($s.armedBytes / 1GB, 2)) GB could come back from $($s.armedFiles -join ', ')"
+}
+
+function Disarm($plan, $s) {
+	Remove-Task $plan.tasks.restart
+	$s.armedUtc = $null; $s.armedBytes = $null; $s.armedFiles = $null; $s.tries = 0
+	Save-State $s
+}
+
+function Remove-All($plan) {
+	Repair $plan | Out-Null
+	Remove-Task $plan.tasks.restart
+	Remove-Task $plan.tasks.ready
+	try {
+		$svc = New-Object -ComObject Schedule.Service
+		$svc.Connect()
+		$folderName = Split-Path $plan.tasks.ready -Parent
+		$parent = $svc.GetFolder((Split-Path $folderName -Parent))
+		if ($svc.GetFolder($folderName).GetTasks(1).Count -eq 0) { $parent.DeleteFolder((Split-Path $folderName -Leaf), 0) }
+	} catch { }
+	Log 'removed'
+	Remove-Item -LiteralPath $Folder -Recurse -Force -ErrorAction SilentlyContinue
+	$parent = Split-Path $Folder -Parent
+	if ((Test-Path -LiteralPath $parent) -and -not (Get-ChildItem -LiteralPath $parent -Force)) { Remove-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue }
+}
+
+# ---------------------------------------------------------------- the modes
+
+function Do-Arm($plan) {
+	$s = Load-State
+	$repair = Repair $plan
+	if ($repair.restored.Count -or $repair.attached.Count) { Log "put back: $(@($repair.restored + $repair.attached) -join ', ')" }
+	$worth = @(Get-Worth $plan (Get-Attached))
+	$armed = Task-Exists $plan.tasks.restart
+	if (-not $worth.Count) {
+		if ($armed) { Log 'not enough could come back any more: no longer armed'; Disarm $plan $s }
+		else { Log 'not enough could come back: nothing to arm' }
+		return
+	}
+	if ($armed) { Log 'armed already'; return }
+	if ($s.lastRunUtc -and ((Now) - [datetime]::Parse($s.lastRunUtc).ToUniversalTime()).TotalDays -lt [double]$plan.everyDays) {
+		Log "the last run was under $($plan.everyDays) days ago: waiting"
+		return
+	}
+	Arm-Restart $plan $s $worth
+}
+
+function Do-Boot($plan) {
+	$s = Load-State
+	$t0 = Get-Date
+	$run = [pscustomobject]@{ startedUtc = (Iso (Now)); endedUtc = $null; seconds = 0; outcome = 'done'; why = ''; wonBytes = 0L; disks = @() }
+
+	# The PC restarted while a run worked: put everything back, and that's this run.
+	if (Test-Path -LiteralPath $RunningFile) {
+		Log 'the last run didn''t finish: putting everything back'
+		Repair $plan | Out-Null
+		$run.outcome = 'stopped'; $run.why = 'The PC restarted while it worked last time. The drives were put back as they were.'
+		Finish-Run $plan $s $run $t0 $true
+		return
+	}
+
+	if (Test-SignedIn) {
+		$s.tries = [int]$s.tries + 1
+		Log "someone was signed in already (try $($s.tries))"
+		$run.outcome = 'waited'; $run.why = 'Someone was signed in already, so it waits for the next restart.'
+		$give = $s.tries -ge [int]$plan.maxTries
+		if ($give) { $run.why = 'Someone was signed in already at each of the last restarts, so it stopped trying for now.' }
+		Finish-Run $plan $s $run $t0 $give
+		return
+	}
+
+	Backup-AutoAttach $plan | Out-Null
+	Repair $plan | Out-Null
+	$worth = @(Get-Worth $plan (Get-Attached))
+	if (-not $worth.Count) {
+		$run.outcome = 'skipped'; $run.why = 'Not enough could come back any more.'
+		Finish-Run $plan $s $run $t0 $true
+		return
+	}
+
+	foreach ($d in $worth) {
+		if (Test-SignedIn) { $run.outcome = 'stopped'; $run.why = 'Someone signed in, so it stopped before the next drive.'; break }
+		$r = Compact-Disk $plan $d
+		$run.disks = @($run.disks) + @($r)
+		if ($r.outcome -eq 'stopped') { $run.outcome = 'stopped'; $run.why = $r.why; break }
+	}
+	# Every entry of a disk this run worked on is there again, or put back now.
+	$restored = @(Restore-AutoAttach $plan @($run.disks | ForEach-Object { $_.file }))
+	if ($restored.Count) { Log "AutoAttachVirtualDisks put back after the run for $($restored -join ', ')" }
+
+	$run.wonBytes = [long](($run.disks | Measure-Object wonBytes -Sum).Sum)
+	$failed = @($run.disks | Where-Object { $_.outcome -eq 'failed' })
+	$skipped = @($run.disks | Where-Object { $_.outcome -eq 'skipped' })
+	if ($run.outcome -eq 'done' -and $failed.Count) { $run.outcome = 'failed'; $run.why = $failed[0].why }
+	elseif ($run.outcome -eq 'done' -and $skipped.Count -eq $run.disks.Count) { $run.outcome = 'skipped'; $run.why = $skipped[0].why }
+	# Stopped by a sign-in before anything was won: it tries again at the next restart (up to maxTries).
+	$again = $run.outcome -eq 'stopped' -and $run.wonBytes -eq 0
+	if ($again) { $s.tries = [int]$s.tries + 1 }
+	Finish-Run $plan $s $run $t0 (-not $again -or $s.tries -ge [int]$plan.maxTries)
+}
+
+function Finish-Run($plan, $s, $run, [datetime]$t0, [bool]$disarm) {
+	$run.endedUtc = Iso (Now)
+	$run.seconds = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+	if ($run.outcome -ne 'waited') { $s.lastRunUtc = $run.endedUtc }
+	Add-Run $s $run
+	Log "run $($run.outcome): $([math]::Round($run.wonBytes / 1GB, 2)) GB won back in $($run.seconds) s$(if ($run.why) { ' (' + $run.why + ')' })"
+	if ($disarm) { Disarm $plan $s }
+}
+
+try {
+	Load-Native
+	if ($Mode -eq 'Measure') {
+		ConvertTo-Json -InputObject @(Get-Attached) -Depth 5
+		exit 0
+	}
+	$plan = Load-Plan
+	if ($Mode -ne 'Remove' -and (Test-HeiwardGone $plan)) {
+		Log 'Heiward is gone from this PC: removing the job'
+		Remove-All $plan
+		exit 0
+	}
+	switch ($Mode) {
+		'SetUp' {
+			Backup-AutoAttach $plan | Out-Null
+			# Once a day by itself too, so the job goes on (and goes, once Heiward is uninstalled) without Heiward's page.
+			$daily = '<CalendarTrigger><StartBoundary>2026-01-01T13:00:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>'
+			Register-Task $plan.tasks.ready (Task-Xml 'Heiward: gets your Dev Drives ready to win back space at the next restart, when enough can come back. Your Heiward may start it; it changes nothing else.' $daily 'Arm' (Sddl $plan 'FRFX') 'PT30M' $true)
+			Log "set up for $(@($plan.disks) -join ', ')"
+			Do-Arm $plan
+		}
+		'Arm' { Backup-AutoAttach $plan | Out-Null; Do-Arm $plan }
+		'Boot' { Do-Boot $plan }
+		'Repair' { Repair $plan | Out-Null }
+		'Remove' { Remove-All $plan }
+	}
+	exit 0
+}
+catch {
+	Log "failed: $($_.Exception.Message)"
+	# Whatever went wrong, no approved disk is left detached.
+	try { if ($plan) { Repair $plan | Out-Null } } catch { Log "repair failed: $($_.Exception.Message)" }
+	exit 1
+}

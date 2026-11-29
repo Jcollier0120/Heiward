@@ -453,6 +453,50 @@ dev.SetAction(r => {
 });
 root.Subcommands.Add(dev);
 
+var devDrivesOn = new Option<bool>("--on") { Description = "Turn the job on, as administrator (Windows asks): it then wins the space back at a restart, before you sign in, when enough can come back." };
+var devDrivesOff = new Option<bool>("--off") { Description = "Turn the job off, as administrator: its tasks and its folder in Program Files go." };
+var devDrivesArm = new Option<bool>("--arm") { Description = "Ask the job to get ready now (it arms the next restart when enough can come back)." };
+var devDrivesUser = new Option<string[]>("--user") { Description = "With --on: the account (SID) that may start the job's Get ready task. This account's when left out.", AllowMultipleArgumentsPerToken = false };
+var devDrivesDisk = new Option<string[]>("--disk") { Description = "With --on: a virtual disk's file the job may compact (attached now). Every one worth it when left out." };
+var devDrivesCmd = new Command("devdrives", "Dev Drives: what their files hold beyond what they use, and the job that wins it back at a restart.") { devDrivesOn, devDrivesOff, devDrivesArm, devDrivesUser, devDrivesDisk };
+devDrivesCmd.SetAction(async (r, ct) => {
+	if (r.GetValue(devDrivesOn)) {
+		string[] users = r.GetValue(devDrivesUser) is { Length: > 0 } u ? u : System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value is { } me ? [me] : [];
+		int rc = DevDrives.TurnOn(r.GetValue(devDrivesDisk) ?? [], users, Console.WriteLine);
+		AgentPaths.AppendLog($"Dev Drives: turned on, as administrator: {(rc == 0 ? "done" : "failed")}");
+		return rc;
+	}
+	if (r.GetValue(devDrivesOff)) {
+		int rc = DevDrives.TurnOff(Console.WriteLine);
+		AgentPaths.AppendLog($"Dev Drives: turned off, as administrator: {(rc == 0 ? "done" : "failed")}");
+		return rc;
+	}
+	DevDrives.Look look = DevDrives.Now();
+	if (r.GetValue(devDrivesArm)) {
+		if (look.Plan == null) { Console.Error.WriteLine("The job is off: turn it on first (hei devdrives --on, or the Drives tab)."); return 1; }
+		var psi = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe")) { UseShellExecute = false };
+		foreach (string a in new[] { "/Run", "/TN", look.Plan.Tasks.Ready }) psi.ArgumentList.Add(a);
+		using var p = System.Diagnostics.Process.Start(psi)!;
+		await p.WaitForExitAsync(ct);
+		return p.ExitCode;
+	}
+	if (look.Disks.Count == 0) Console.WriteLine("No expandable virtual disk (a Dev Drive's file) is attached on this PC.");
+	foreach (VirtualDisk d in look.Disks)
+		Console.WriteLine($"{d.Name}: its file {d.File} is {Format.Bytes(d.FileBytes)} on {d.HostRoot}, holding {Format.Bytes(d.UsedBytes)}: " +
+			$"{Format.Bytes(d.SlackBytes)} could come back.");
+	long worth = (look.Plan != null ? look.Worth : look.Offer).Sum(d => d.SlackBytes);
+	Console.WriteLine(look.Plan == null
+		? worth > 0 ? $"The job is off: turned on, it would win back up to {Format.Bytes(worth)} at the next restart (hei devdrives --on)." : "The job is off, and there's not enough to win back to be worth it."
+		: look.Armed ? $"The job is on, and wins back up to {Format.Bytes(look.State?.ArmedBytes ?? worth)} at the next restart."
+		: look.WaitsUntilUtc is { } until ? $"The job is on; it ran lately, and waits until {until.ToLocalTime():g}."
+		: worth > 0 ? $"The job is on: it arms the next restart within the hour ({Format.Bytes(worth)} could come back)."
+		: "The job is on, and there's not enough to win back now.");
+	if (look.LastRun is { } last)
+		Console.WriteLine($"Last run {last.EndedUtc?.ToLocalTime():g}: {last.Outcome}, {Format.Bytes(last.WonBytes)} won back in {last.Seconds:0.#} s{(last.Why.Length > 0 ? " (" + last.Why + ")" : "")}.");
+	return 0;
+});
+root.Subcommands.Add(devDrivesCmd);
+
 var gamesScan = new Option<bool>("--scan") { Description = "Check again now (otherwise: show the last check)." };
 var gamesCmd = new Command("games", "Game mode: installed games, and what games and their launchers leave behind (leftovers, download caches, shader caches, crash dumps).") { gamesScan };
 gamesCmd.SetAction(r => {
