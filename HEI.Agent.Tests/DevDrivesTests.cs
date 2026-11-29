@@ -80,6 +80,11 @@ public sealed class DevDrivesTests {
 		Assert.Contains("23 GB could come back from E: Dev Data", w);
 		// Not enough: nothing to say.
 		Assert.Empty(DevDrives.Warnings(Look([Disk(@"C:\Dev Data.vhdx", @"E:\", 74, 70)])));
+		// A drive that can grow more than its host drive has free is information, never a warning.
+		var growing = Disk(@"C:\Dev Projects.vhdx", @"D:\", 70, 70, maxGb: 150, hostFreeGb: 18);
+		Assert.True(growing.BeyondHostBytes > 0);
+		Assert.Empty(DevDrives.Warnings(Look([growing])));
+		Assert.Empty(DevDrives.Warnings(Look([growing], new DevDrivesPlan { Disks = [growing.File] }, new DevDrivesState())));
 	}
 
 	[Fact]

@@ -1361,10 +1361,6 @@ function renderDevDrives(d) {
       el('span', 'muted', ' It uses ' + bytes(disk.usedBytes) + ' of its ' + bytes(disk.fileBytes) + ' file (on ' + host + ').' +
         (d.on && !disk.approved ? ' Not one Heiward compacts.' : '')));
     list.append(li);
-    // It shows more free space than its host drive has: filling it fills the host first.
-    if (disk.beyondHostBytes > 0) {
-      list.append(el('li', 'warn-line', disk.name + ' can grow ' + bytes(disk.growBytes) + ' more, ' + bytes(disk.beyondHostBytes) + ' more than ' + host + ' has free.'));
-    }
   }
   parts.push(list);
 

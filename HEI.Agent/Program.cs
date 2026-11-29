@@ -483,8 +483,7 @@ devDrivesCmd.SetAction(async (r, ct) => {
 	if (look.Disks.Count == 0) Console.WriteLine("No expandable virtual disk (a Dev Drive's file) is attached on this PC.");
 	foreach (VirtualDisk d in look.Disks)
 		Console.WriteLine($"{d.Name}: its file {d.File} is {Format.Bytes(d.FileBytes)} on {d.HostRoot}, holding {Format.Bytes(d.UsedBytes)}: " +
-			$"{Format.Bytes(d.SlackBytes)} could come back. It can grow {Format.Bytes(d.GrowBytes)} more" +
-			(d.BeyondHostBytes > 0 ? $", {Format.Bytes(d.BeyondHostBytes)} more than {d.HostRoot} has free." : "."));
+			$"{Format.Bytes(d.SlackBytes)} could come back.");
 	long worth = (look.Plan != null ? look.Worth : look.Offer).Sum(d => d.SlackBytes);
 	Console.WriteLine(look.Plan == null
 		? worth > 0 ? $"The job is off: turned on, it would win back up to {Format.Bytes(worth)} at the next restart (hei devdrives --on)." : "The job is off, and there's not enough to win back to be worth it."
