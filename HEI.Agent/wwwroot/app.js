@@ -1393,7 +1393,8 @@ function renderDevDrives(d) {
       const card = el('div', 'devdrives-card');
       card.append(el('div', 'devdrives-offer', 'Win back up to ' + bytes(d.worthBytes) + ' from your Dev Drives at ' + when));
       card.append(el('p', 'small', 'Windows never gives this space back by itself. Once you turn this on, Heiward does it at ' + when + ', once you\'ve signed out: ' +
-        'Windows waits a minute or two while each Dev Drive is compacted and put back where it was. It does it again whenever ' + bytes(d.thresholds.worthBytes) +
+        'that takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer, and the screen says how it\'s going while each Dev Drive is compacted and put back where it was. ' +
+        'It does it again whenever ' + bytes(d.thresholds.worthBytes) +
         ' or more could come back (at most every ' + d.thresholds.everyDays + ' days). ' +
         (!d.atShutdown ? 'Use Restart, not Shut down. ' : d.fastStartup === 'on' ? 'Until then Heiward pauses Windows\' Fast Startup, so that one start is a little slower; it\'s back on after. ' : '') + told));
       const row = el('div', 'devdrives-actions');
@@ -1435,15 +1436,22 @@ function renderDevDrives(d) {
 }
 
 /**
- * What to know while a run is armed. This job runs as Windows shuts down or restarts, once everyone has signed out, and
- * Windows waits for it. An older one ran as Windows started, and a sign-in stopped it: the owner's PIN beat it within
- * half a minute (2026-12-14), so it asks for a minute at the sign-in screen, and the first ones for Restart too.
+ * What to know while a run is armed. This job runs as Windows shuts down or restarts, once everyone has signed out:
+ * Windows waits for it, about extraMinutes longer (from how fast the runs here went), and its screen says how it's going.
+ * An older one ran as Windows started, and a sign-in stopped it (the owner's PIN beat it within half a minute,
+ * 2026-12-14): it says so, and asks no one to wait; Update it is beside it.
  */
 function devDrivesArmedNote(d) {
   const paused = d.fastStartup === 'paused' ? ' Heiward has paused Windows\' Fast Startup until then, so that start is a little slower.' : '';
-  if (d.afterSignOut) return 'Windows takes a minute or two longer to shut down or restart then.' + paused;
-  const wait = 'Wait a minute at the sign-in screen after: signing in stops it.';
-  return !d.atShutdown ? 'Use Restart, not Shut down. ' + wait : wait + paused;
+  if (d.afterSignOut) return 'It takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer than usual, and the screen says how it\'s going: don\'t turn off your PC then.' + paused;
+  if (!d.atShutdown) return 'Until you update it, it runs only as Windows starts after a restart, and signing in stops it.';
+  return 'Until you update it, it runs as Windows starts, and signing in stops it.' + paused;
+}
+
+/** "a minute", "4 minutes": how much longer a shutdown or restart takes for a run (DevDrives.Minutes). */
+function devDrivesMinutes(n) {
+  const m = Math.max(1, Math.round(n || 1));
+  return m === 1 ? 'a minute' : m + ' minutes';
 }
 
 /** When the job runs: at the next restart or shutdown; at the next restart only, for an older job that pauses no Fast Startup. */

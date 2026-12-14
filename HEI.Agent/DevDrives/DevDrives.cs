@@ -147,6 +147,14 @@ namespace HEI.Agent {
 		public const string ReadyTask = @"\Heiward\Dev Drives\Get ready", RestartTask = @"\Heiward\Dev Drives\At the next restart";
 		/// <summary>The job's service (compact.ps1's $ServiceName), which Windows waits for as it shuts down.</summary>
 		public const string ServiceName = "HeiwardDevDrives";
+		/// <summary>A run as Windows shuts down stops compacting after this long, the drive put back first (compact.ps1's $ShutdownMinutes).</summary>
+		public const int ShutdownMinutes = 10;
+		/// <summary>
+		/// How long a disk takes, in seconds for each gigabyte its file holds, until a run on this PC measured its own
+		/// (compact.ps1's $SecondsPerGB); and never less than <see cref="LeastSeconds"/> (its $LeastSeconds).
+		/// </summary>
+		public const double SecondsPerGB = 2;
+		public const int LeastSeconds = 30;
 		/// <summary>"Get ready" asked at most this often, unless a disk needs putting back.</summary>
 		static readonly TimeSpan AskEvery = TimeSpan.FromHours(6);
 		/// <summary>The measure is kept this long: the page asks every 20 seconds, and it doesn't change by the second.</summary>
@@ -262,6 +270,28 @@ namespace HEI.Agent {
 			public DateTime? WaitsUntilUtc => State?.LastRunUtc is { } last && last.AddDays(Rules.EveryDays) > NowUtc ? last.AddDays(Rules.EveryDays) : null;
 			/// <summary>An approved disk isn't attached although Windows attaches it (or a run stopped mid-disk): the job puts it back.</summary>
 			public bool Missing => Plan != null && (Running || Plan.Disks.Any(f => !Disks.Any(d => d.File.Equals(f, StringComparison.OrdinalIgnoreCase)) && AutoAttached(f)));
+			/// <summary>How much longer the next shutdown or restart takes for the run, in minutes (<see cref="DevDrives.ExtraMinutes"/>).</summary>
+			public int ExtraMinutes => DevDrives.ExtraMinutes(Plan != null ? Worth : Offer, State);
+		}
+
+		/// <summary>Seconds a gigabyte of a disk's file takes, as this PC's runs measured it (compact.ps1's Get-Rate); <see cref="SecondsPerGB"/> before any did.</summary>
+		internal static double Rate(DevDrivesState? state) {
+			var done = (state?.Runs ?? []).SelectMany(r => r.Disks).Where(d => d.Outcome == "done" && d.Seconds > 0 && d.BeforeBytes > 0).ToList();
+			return done.Count > 0 ? done.Sum(d => d.Seconds) / (done.Sum(d => (double)d.BeforeBytes) / (1L << 30)) : SecondsPerGB;
+		}
+
+		/// <summary>
+		/// How much longer a shutdown or restart takes for a run on <paramref name="disks"/>, in whole minutes: each disk's
+		/// time as compact.ps1's Estimate-Seconds has it, together, and never more than a run may take (it stops compacting
+		/// after <see cref="ShutdownMinutes"/>, then puts the drive back). At least a minute.
+		/// </summary>
+		/// <summary>"a minute", "4 minutes".</summary>
+		public static string Minutes(int minutes) => minutes == 1 ? "a minute" : $"{minutes} minutes";
+
+		internal static int ExtraMinutes(IEnumerable<VirtualDisk> disks, DevDrivesState? state) {
+			double rate = Rate(state);
+			double seconds = disks.Sum(d => Math.Max(LeastSeconds, rate * d.FileBytes / (double)(1L << 30)));
+			return (int)Math.Clamp(Math.Ceiling(seconds / 60), 1, ShutdownMinutes + 1);
 		}
 
 		public static Look Now(DateTime? nowUtc = null) => new(Measure(), Plan(), State(), RunningFile(), DevDrivesNotes.Load(), nowUtc ?? DateTime.UtcNow,
@@ -316,6 +346,8 @@ namespace HEI.Agent {
 				atShutdown = look.AtShutdown,
 				// It runs as Windows shuts down, once everyone has signed out; else as Windows starts, before anyone signs in.
 				afterSignOut = look.AfterSignOut,
+				// How much longer the next shutdown or restart takes for the run, in minutes: the card says so ahead of time.
+				extraMinutes = look.ExtraMinutes,
 				// The job set up here is older than this Heiward's: the card offers to update it.
 				update = look.UpdateReady,
 				// "paused": the job paused Fast Startup until its run; "on"; "off".

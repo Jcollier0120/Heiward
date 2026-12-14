@@ -176,8 +176,8 @@ public sealed class DevDrivesShutdownTests {
 		// Get ready: running while armed (a job armed by an older Heiward too, once it's updated), stopped when nothing is.
 		string ready = Function(script, "Do-Arm");
 		Assert.Contains("Sync-JobService $armed", ready);
-		Assert.Contains("Sync-FastStartup $s $false; Sync-JobService $false", ready);
-		Assert.Contains("'Repair' { Repair $plan | Out-Null; Sync-FastStartup (Load-State) (Task-Exists $plan.tasks.restart); Sync-JobService (Task-Exists $plan.tasks.restart) }", script);
+		Assert.Contains("Sync-FastStartup $s $false; Sync-Details $s $false; Sync-JobService $false", ready);
+		Assert.Contains("'Repair' { Repair $plan | Out-Null; Sync-FastStartup (Load-State) (Task-Exists $plan.tasks.restart); Sync-Details (Load-State) (Task-Exists $plan.tasks.restart); Sync-JobService (Task-Exists $plan.tasks.restart) }", script);
 		// Turned off, or Heiward gone: the service goes before the folder its program is in.
 		string remove = Function(script, "Remove-All");
 		Assert.True(remove.IndexOf("Remove-JobService", StringComparison.Ordinal) < remove.IndexOf("Remove-Item -LiteralPath $Folder", StringComparison.Ordinal));
@@ -198,9 +198,17 @@ public sealed class DevDrivesShutdownTests {
 	[Fact]
 	public void AsWindowsShutsDown_TheServiceRunsTheScriptsShutdown_WhichRunsWhenArmed_WithTimeToSpare() {
 		string script = Script;
-		Assert.Contains("'Shutdown' { Do-Run $plan 'shutdown' }", script);
-		Assert.Contains("'Boot' { Do-Run $plan 'start' }", script);
+		Assert.Contains("'Shutdown' { Do-Run $plan }", script);
+		Assert.Contains("'Boot' { Do-Boot $plan }", script);
 		Assert.Contains("[ValidateSet('SetUp', 'Arm', 'Shutdown', 'Boot', 'Repair', 'Remove', 'Measure')]", script);
+		// As Windows starts, nothing is compacted: someone may sign in any moment. Only what a cut-short run left is put back.
+		string boot = Function(script, "Do-Boot");
+		Assert.DoesNotContain("Compact-Disk", boot);
+		Assert.DoesNotContain("Do-Run", boot);
+		Assert.Contains("Repair $plan", boot);
+		// A run as Windows shut down that leaves it armed isn't counted again as Windows starts.
+		Assert.Contains("if (-not $disarm) { $s.ranAtShutdownUtc = Iso (Now) }", Function(script, "Do-Run"));
+		Assert.Contains("if ($s.ranAtShutdownUtc) {", boot);
 		string run = Function(script, "Do-Run");
 		Assert.Contains("if (-not (Task-Exists $plan.tasks.restart)) {", run);
 		Assert.Contains("$script:ShuttingDown = $true", run);
@@ -269,24 +277,29 @@ public sealed class DevDrivesShutdownTests {
 		return js;
 	}
 
-	static string ArmedNote(Engine js, bool afterSignOut, bool atShutdown, string fastStartup) {
-		js.SetValue("d", JsonSerializer.Serialize(new { afterSignOut, atShutdown, fastStartup }));
+	static string ArmedNote(Engine js, bool afterSignOut, bool atShutdown, string fastStartup, int extraMinutes = 3) {
+		js.SetValue("d", JsonSerializer.Serialize(new { afterSignOut, atShutdown, fastStartup, extraMinutes }));
 		return js.Evaluate("devDrivesArmedNote(JSON.parse(d))").AsString();
 	}
 
 	[Fact]
-	public void WhileArmed_TheCardSaysWhatToExpect_AndAnOlderJobAsksForAMinuteAtTheSignInScreen() {
+	public void WhileArmed_TheCardSaysHowMuchLongerAShutdownTakes_AndAsksNoOneToWaitAtTheSignInScreen() {
 		Engine js = PageEngine();
-		Assert.Equal("Windows takes a minute or two longer to shut down or restart then. Heiward has paused Windows' Fast Startup until then, so that start is a little slower.",
+		js.Execute(ThePage.Function(ThePage.Asset("app.js").ReplaceLineEndings("\n"), "devDrivesMinutes"));
+		Assert.Equal("It takes about 3 minutes longer than usual, and the screen says how it's going: don't turn off your PC then. Heiward has paused Windows' Fast Startup until then, so that start is a little slower.",
 			ArmedNote(js, afterSignOut: true, atShutdown: true, fastStartup: "paused"));
-		Assert.Equal("Windows takes a minute or two longer to shut down or restart then.", ArmedNote(js, afterSignOut: true, atShutdown: true, fastStartup: "off"));
-		// Older jobs, until they're updated: the honest words.
-		Assert.Equal("Wait a minute at the sign-in screen after: signing in stops it. Heiward has paused Windows' Fast Startup until then, so that start is a little slower.",
+		Assert.Equal("It takes about a minute longer than usual, and the screen says how it's going: don't turn off your PC then.", ArmedNote(js, afterSignOut: true, atShutdown: true, fastStartup: "off", extraMinutes: 1));
+		// Older jobs, until they're updated: what they do, and no one asked to wait.
+		Assert.Equal("Until you update it, it runs as Windows starts, and signing in stops it. Heiward has paused Windows' Fast Startup until then, so that start is a little slower.",
 			ArmedNote(js, afterSignOut: false, atShutdown: true, fastStartup: "paused"));
-		Assert.Equal("Use Restart, not Shut down. Wait a minute at the sign-in screen after: signing in stops it.", ArmedNote(js, afterSignOut: false, atShutdown: false, fastStartup: "on"));
-		string card = ThePage.Function(ThePage.Asset("app.js").ReplaceLineEndings("\n"), "renderDevDrives");
+		Assert.Equal("Until you update it, it runs only as Windows starts after a restart, and signing in stops it.", ArmedNote(js, afterSignOut: false, atShutdown: false, fastStartup: "on"));
+		string page = ThePage.Asset("app.js").ReplaceLineEndings("\n");
+		string card = ThePage.Function(page, "renderDevDrives");
 		Assert.Contains("'Next: at ' + when + ', up to ' + bytes(d.armedBytes || d.worthBytes) + '. ' + devDrivesArmedNote(d)", card);
-		Assert.Contains("once you\\'ve signed out: ' +", card);
+		// Ahead of turning it on, too: how much longer.
+		Assert.Contains("'that takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer, and the screen says how it\\'s going", card);
 		Assert.Contains("'A newer job comes with this Heiward: it runs as Windows shuts down or restarts, once you\\'ve signed out, so signing in quickly can\\'t stop it. '", card);
+		foreach (string words in new[] { "sign-in screen", "Wait a minute", "minute or two" })
+			Assert.DoesNotContain(words, card + ThePage.Function(page, "devDrivesArmedNote"));
 	}
 }
