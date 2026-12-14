@@ -8,22 +8,33 @@
 # is in that folder: it reads nothing a user can write. It compacts only the disks plan.json lists, the ones the
 # person saw on the card and said yes to.
 #
-#   -Mode SetUp    (Heiward's setup, as administrator, also when it updates these files): registers "Get ready", then
-#                  arms as below.
+#   -Mode SetUp    (Heiward's setup, as administrator, also when it updates these files): builds its helpers (the native
+#                  code, and the service, from the files beside it), registers the service and "Get ready", then arms as below.
 #   -Mode Arm      ("Get ready", as SYSTEM, daily; the person's Heiward may start it, nothing more): puts back anything a run
-#                  left undone, then registers the one-time task for the next start of Windows if enough could come back
-#                  and the last run was long enough ago.
-#   -Mode Boot     (that task, as SYSTEM, as Windows starts, before anyone signs in): for each disk, biggest first: trim its
-#                  free space while attached, detach it, attach it read-only, compact it, detach it, attach it again as
-#                  Windows had it.
-#                  Removes its own task when done.
-#   -Mode Repair   puts back AutoAttachVirtualDisks entries and attaches approved disks that aren't (and Fast Startup,
-#                  when nothing is armed).
-#   -Mode Remove   (turning it off, as administrator): repairs, puts Fast Startup back, then removes both tasks and this folder.
+#                  left undone, then arms the next shutdown or restart if enough could come back and the last run was long
+#                  enough ago: starts the service, and registers the one-time task for the next start of Windows.
+#   -Mode Shutdown (the service, as SYSTEM, as Windows shuts down or restarts, once everyone has signed out; Windows waits
+#                  for it): for each disk, biggest first: trim its free space while attached, detach it, attach it
+#                  read-only, compact it, detach it, attach it again as Windows had it. Stops compacting after
+#                  $ShutdownMinutes, the drive put back first. Then disarms.
+#   -Mode Boot     (that task, as SYSTEM, as Windows starts): puts back what a run cut short left undone (the power went
+#                  mid-run, say); and if Windows shut down without the run (the service wasn't asked), the same run as
+#                  above, unless someone has signed in. Removes its own task when done.
+#   -Mode Repair   puts back AutoAttachVirtualDisks entries and attaches approved disks that aren't (and Fast Startup and the
+#                  service, when nothing is armed).
+#   -Mode Remove   (turning it off, as administrator): repairs, puts Fast Startup back, then removes the service, both tasks
+#                  and this folder.
 #   -Mode Measure  prints the attached virtual disks as JSON.
 #
-# Never leaves a drive missing when someone signs in: a sign-in that starts mid-run stops it, and the disk is attached
-# again first. On any failure the disk is attached again read-write and its AutoAttachVirtualDisks entry put back.
+# Why as Windows shuts down: as Windows starts, a person signing in within half a minute (a PIN, a face) beat the run
+# every time, and nothing on Windows Home holds the sign-in screen for it (a startup script needs Group Policy's script
+# extension, which Home leaves out). As Windows shuts down or restarts, everyone has signed out already, and Windows waits
+# for a service that asks (SERVICE_CONTROL_PRESHUTDOWN, as it does for its own updates) on every edition. The service,
+# HeiwardDevDrives.exe, is built from service.cs at setup; Windows starts it only while a run is armed.
+#
+# Never leaves a drive missing when someone signs in: no one signs in while Windows shuts down, and as Windows starts a
+# sign-in that starts mid-run stops it, the disk attached again first. On any failure the disk is attached again
+# read-write and its AutoAttachVirtualDisks entry put back.
 #
 # A shutdown starts it too, not only a restart. With Windows' Fast Startup on, Shut down only hibernates Windows' own
 # session and the next start resumes it: no boot, so the task wouldn't run. While the task is armed, Fast Startup is
@@ -31,7 +42,7 @@
 # disarmed, repaired or turned off. Only what the job changed is put back: Fast Startup that was off is never touched,
 # and a value someone set in the meantime is left as they set it.
 param(
-	[ValidateSet('SetUp', 'Arm', 'Boot', 'Repair', 'Remove', 'Measure')]
+	[ValidateSet('SetUp', 'Arm', 'Shutdown', 'Boot', 'Repair', 'Remove', 'Measure')]
 	[string]$Mode = 'Boot',
 	[string]$Folder = $PSScriptRoot,
 	# Tests on scratch disks only: a file whose being there stands for someone signing in, in place of Windows' sessions.
@@ -40,9 +51,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # This job's version. Heiward reads it here and in the copy it carries, and offers to update an older job on this PC
-# (2: a shutdown starts it too).
-$JobVersion = 2
+# (2: a shutdown starts it too; 3: it runs as Windows shuts down or restarts, once everyone has signed out).
+$JobVersion = 3
 $AutoAttach = 'HKLM:\SYSTEM\CurrentControlSet\Control\AutoAttachVirtualDisks'
+# The service Windows waits for as it shuts down (service.cs), built into this folder at setup.
+$ServiceName = 'HeiwardDevDrives'
+$ServiceExe = Join-Path $Folder 'HeiwardDevDrives.exe'
+# A run as Windows shuts down stops compacting after this long, the drive put back first (Windows waits up to 20 minutes:
+# service.cs's WaitMinutes).
+$ShutdownMinutes = 10
 # Where Windows keeps Fast Startup's switch (HiberbootEnabled: 1 on, 0 off).
 $PowerKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
 $PlanFile = Join-Path $Folder 'plan.json'
@@ -78,14 +95,36 @@ function Write-Json([string]$path, $value) {
 	Move-Item -LiteralPath $tmp -Destination $path -Force
 }
 
-function Load-Native {
-	if (-not ('HeiVhd.Disks' -as [type])) { Add-Type -Path (Join-Path $Folder 'VhdNative.cs') -IgnoreWarnings }
+# The native code as setup built it (VhdNative-<its source's hash>.dll), so a run starts without compiling it first; the
+# source itself, compiled now, when there's no such build of it.
+function Native-Dll {
+	$sha = [Security.Cryptography.SHA256]::Create()
+	try { $hash = -join @($sha.ComputeHash([IO.File]::ReadAllBytes((Join-Path $Folder 'VhdNative.cs'))) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') }) }
+	finally { $sha.Dispose() }
+	return Join-Path $Folder "VhdNative-$hash.dll"
 }
 
+function Load-Native {
+	if ('HeiVhd.Disks' -as [type]) { return }
+	try {
+		$dll = Native-Dll
+		if (Test-Path -LiteralPath $dll) { Add-Type -Path $dll; return }
+	} catch { Log "the native code as built didn't load: $($_.Exception.Message)" }
+	Add-Type -Path (Join-Path $Folder 'VhdNative.cs') -IgnoreWarnings
+}
+
+# As Windows shuts down (the Shutdown mode), no one is signed in, and no one can sign in until it starts again.
+$script:ShuttingDown = $false
+# When a run as Windows shuts down stops compacting; never for one as Windows starts.
+$script:Until = [datetime]::MaxValue
+
 function Test-SignedIn {
+	if ($script:ShuttingDown) { return $false }
 	if ($SignInFile) { return (Test-Path -LiteralPath $SignInFile) }
 	return ([HeiVhd.Native]::SignedIn().Count -gt 0)
 }
+
+function Test-OutOfTime { return (Get-Date) -gt $script:Until }
 
 function Same([string]$a, [string]$b) { return [string]::Equals($a, $b, [StringComparison]::OrdinalIgnoreCase) }
 
@@ -453,9 +492,10 @@ function Compact-Disk($plan, $d) {
 			}
 			else {
 				Log "attached $($d.File) read-only"
-				$stop = [Func[bool]] { Test-SignedIn }
+				$stop = [Func[bool]] { (Test-SignedIn) -or (Test-OutOfTime) }
 				$err = $f.Compact($stop, $null)
-				if ([HeiVhd.VirtualDiskFile]::Stopped($err)) { $outcome = 'stopped'; $why = 'Someone signed in, so it stopped and put the drive back first.'; Log "compaction of $($d.File) stopped: someone signed in" }
+				if ([HeiVhd.VirtualDiskFile]::Stopped($err) -and (Test-OutOfTime)) { $outcome = 'stopped'; $why = 'It ran out of time as Windows shut down, so it stopped and put the drive back first.'; Log "compaction of $($d.File) stopped: out of time" }
+				elseif ([HeiVhd.VirtualDiskFile]::Stopped($err)) { $outcome = 'stopped'; $why = 'Someone signed in, so it stopped and put the drive back first.'; Log "compaction of $($d.File) stopped: someone signed in" }
 				elseif ($err -ne 0) { $outcome = 'failed'; $why = "Windows couldn't compact the drive's file."; Log "compacting $($d.File) failed: $([HeiVhd.VirtualDiskFile]::Message($err))" }
 				else { Log "compacted $($d.File)" }
 				$e2 = $f.Detach()
@@ -554,8 +594,96 @@ function Remove-Task([string]$name) {
 	if (Task-Exists $name) { Schtasks /Delete /TN $name /F | Out-Null; Log "removed task $name" }
 }
 
+# ---------------------------------------------------------------- the service, and the helpers built at setup
+
+# Compiles <source> into <out> (a Library or a ConsoleApplication) with Windows PowerShell's own compiler, in a process of
+# its own (this one may have the native code loaded already). Written beside it first (its name ending as it does, or the
+# compiler makes a library of it), then put in its place.
+function Build([string]$source, [string]$out, [string]$kind) {
+	$new = Join-Path (Split-Path $out -Parent) ('new-' + (Split-Path $out -Leaf))
+	Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+	$ps = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+	$ErrorActionPreference = 'Continue'
+	$said = (& $ps -NoProfile -NonInteractive -Command { param($s, $o, $k) $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Add-Type -Path $s -OutputAssembly $o -OutputType $k -IgnoreWarnings } -args $source, $new, $kind 2>&1 | ForEach-Object { "$_" }) -join ' '
+	if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $new)) { throw "couldn't build $(Split-Path $out -Leaf): $said" }
+	Move-Item -LiteralPath $new -Destination $out -Force
+}
+
+# The native code built ahead (Load-Native), and the service's program, which is replaced only while it doesn't run
+# (Sync-JobService starts it again while armed).
+function Build-Helpers {
+	$dll = Native-Dll
+	if (-not (Test-Path -LiteralPath $dll)) { Build (Join-Path $Folder 'VhdNative.cs') $dll 'Library'; Log "built $(Split-Path $dll -Leaf)" }
+	foreach ($old in @(Get-ChildItem -LiteralPath $Folder -Filter 'VhdNative-*.dll')) {
+		if (-not (Same $old.FullName $dll)) { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue }
+	}
+	Stop-JobService
+	Build (Join-Path $Folder 'service.cs') $ServiceExe 'ConsoleApplication'
+	Log "built $(Split-Path $ServiceExe -Leaf)"
+}
+
+# sc.exe, its output as text and its exit code (as Schtasks). Not "Sc": that's Set-Content's alias.
+function ScExe {
+	$ErrorActionPreference = 'Continue'
+	$out = (& (Join-Path $env:windir 'System32\sc.exe') @args 2>&1 | ForEach-Object { "$_" }) -join ' '
+	return [pscustomobject]@{ code = $LASTEXITCODE; text = $out }
+}
+
+function Get-JobService { return Get-Service -Name $ServiceName -ErrorAction SilentlyContinue }
+
+# Registers the service as one Windows starts only when asked: Sync-JobService has it start with Windows while armed.
+function Register-JobService {
+	$bin = '"' + $ServiceExe + '"'
+	if (Get-JobService) {
+		$path = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+		if (Same $path $bin) { return }
+		Remove-JobService
+	}
+	New-Service -Name $ServiceName -BinaryPathName $bin -DisplayName 'Heiward Dev Drives' -StartupType Manual `
+		-Description 'Wins back the space your Dev Drives'' files hold beyond what they use, as Windows shuts down or restarts once everyone has signed out: Windows waits for it. It runs only while that''s due, and goes with Heiward''s Dev Drives job.' | Out-Null
+	Log "registered the service $ServiceName"
+}
+
+# Running exactly while armed: started now and with Windows, so that it hears Windows shutting down; else stopped, and
+# left for Windows to start only when asked. One stopping already is a run as Windows shuts down: left to finish.
+function Sync-JobService([bool]$armed) {
+	$svc = Get-JobService
+	if (-not $svc) { if ($armed) { Log "the service $ServiceName isn't there: the run waits for Windows to start" }; return }
+	try {
+		if ($armed) {
+			if ($svc.StartType -ne 'Automatic') { Set-Service -Name $ServiceName -StartupType Automatic }
+			if ($svc.Status -eq 'Stopped') { Start-Service -Name $ServiceName; Log 'started the service, which runs it as Windows shuts down or restarts' }
+		} else {
+			if ($svc.StartType -ne 'Manual') { Set-Service -Name $ServiceName -StartupType Manual }
+			if ($svc.Status -eq 'Running') { ScExe stop $ServiceName | Out-Null; Log 'stopped the service: nothing armed' }
+		}
+	} catch { Log "couldn't $(if ($armed) { 'start' } else { 'stop' }) the service: $($_.Exception.Message)" }
+}
+
+function Stop-JobService {
+	$svc = Get-JobService
+	if (-not $svc -or $svc.Status -eq 'Stopped') { return }
+	if ($svc.Status -eq 'Running') { ScExe stop $ServiceName | Out-Null }
+	$deadline = (Get-Date).AddSeconds(30)
+	while ((Get-Date) -lt $deadline) {
+		$svc.Refresh()
+		if ($svc.Status -eq 'Stopped') { return }
+		Start-Sleep -Milliseconds 300
+	}
+	Log "the service $ServiceName didn't stop"
+}
+
+function Remove-JobService {
+	if (-not (Get-JobService)) { return }
+	Stop-JobService
+	$r = ScExe delete $ServiceName
+	if ($r.code -eq 0) { Log "removed the service $ServiceName" } else { Log "couldn't remove the service ${ServiceName}: $($r.text)" }
+}
+
+# ---------------------------------------------------------------- arming
+
 function Arm-Restart($plan, $s, $worth) {
-	$xml = Task-Xml 'Heiward: wins back the space your Dev Drives files hold beyond what they use, once, as Windows next starts (after a restart or a shutdown), before anyone signs in. Removes itself.' `
+	$xml = Task-Xml 'Heiward: as Windows next starts, puts your Dev Drives back if a run as Windows shut down was cut short; and if Windows shut down without it, wins back the space their files hold beyond what they use, before anyone signs in. Removes itself.' `
 		'<BootTrigger><Enabled>true</Enabled></BootTrigger>' 'Boot' (Sddl $plan 'FR') 'PT3H'
 	Register-Task $plan.tasks.restart $xml
 	$s.armedUtc = Iso (Now)
@@ -563,8 +691,9 @@ function Arm-Restart($plan, $s, $worth) {
 	$s.armedFiles = @($worth | ForEach-Object { $_.File })
 	$s.tries = 0
 	Save-State $s
-	Log "armed for the next restart or shutdown: $([math]::Round($s.armedBytes / 1GB, 2)) GB could come back from $($s.armedFiles -join ', ')"
+	Log "armed for the next shutdown or restart: $([math]::Round($s.armedBytes / 1GB, 2)) GB could come back from $($s.armedFiles -join ', ')"
 	Pause-FastStartup $s
+	Sync-JobService $true
 }
 
 function Disarm($plan, $s) {
@@ -572,6 +701,7 @@ function Disarm($plan, $s) {
 	$s.armedUtc = $null; $s.armedBytes = $null; $s.armedFiles = $null; $s.tries = 0
 	Save-State $s
 	Resume-FastStartup $s
+	Sync-JobService $false
 }
 
 function Remove-All($plan) {
@@ -579,6 +709,8 @@ function Remove-All($plan) {
 	Remove-Task $plan.tasks.restart
 	# Its note goes with this folder: Fast Startup is put back first.
 	try { Resume-FastStartup (Load-State) } catch { Log "couldn't put Fast Startup back: $($_.Exception.Message)" }
+	# Its program is in this folder: stopped and gone first.
+	try { Remove-JobService } catch { Log "couldn't remove the service: $($_.Exception.Message)" }
 	Remove-Task $plan.tasks.ready
 	try {
 		$svc = New-Object -ComObject Schedule.Service
@@ -603,11 +735,13 @@ function Do-Arm($plan) {
 	$armed = Task-Exists $plan.tasks.restart
 	if (-not $worth.Count) {
 		if ($armed) { Log 'not enough could come back any more: no longer armed'; Disarm $plan $s }
-		else { Log 'not enough could come back: nothing to arm'; Sync-FastStartup $s $false }
+		else { Log 'not enough could come back: nothing to arm'; Sync-FastStartup $s $false; Sync-JobService $false }
 		return
 	}
-	# Armed already (by an older job, too): Fast Startup paused. Not armed (the task gone, a run that never came): put back.
+	# Armed already (by an older job, too): Fast Startup paused, and the service running. Not armed (the task gone, a run
+	# that never came): put back.
 	Sync-FastStartup $s $armed
+	Sync-JobService $armed
 	if ($armed) { Log 'armed already'; return }
 	if ($s.lastRunUtc -and ((Now) - [datetime]::Parse($s.lastRunUtc).ToUniversalTime()).TotalDays -lt [double]$plan.everyDays) {
 		Log "the last run was under $($plan.everyDays) days ago: waiting"
@@ -616,10 +750,21 @@ function Do-Arm($plan) {
 	Arm-Restart $plan $s $worth
 }
 
-function Do-Boot($plan) {
+# A run: as Windows shuts down or restarts (<at> 'shutdown', the service; Windows waits for it, everyone signed out), or
+# as Windows starts ('start', the task: someone signing in stops it).
+function Do-Run($plan, [string]$at) {
 	$s = Load-State
 	$t0 = Get-Date
-	$run = [pscustomobject]@{ startedUtc = (Iso (Now)); endedUtc = $null; seconds = 0; outcome = 'done'; why = ''; wonBytes = 0L; disks = @() }
+	$run = [pscustomobject]@{ startedUtc = (Iso (Now)); endedUtc = $null; seconds = 0; at = $at; outcome = 'done'; why = ''; wonBytes = 0L; disks = @() }
+
+	if ($at -eq 'shutdown') {
+		# Started only while armed: armed no longer (not enough to win back since, say), nothing to do.
+		if (-not (Task-Exists $plan.tasks.restart)) { Log 'Windows is shutting down, and nothing is armed'; Sync-JobService $false; return }
+		$names = @([HeiVhd.Native]::SignedIn() | ForEach-Object { "$($_.User) (session $($_.Id))" })
+		Log "Windows is shutting down: the run starts$(if ($names.Count) { ', with ' + ($names -join ', ') + ' still listed' })"
+		$script:ShuttingDown = $true
+		$script:Until = (Get-Date).AddMinutes($ShutdownMinutes)
+	}
 
 	# The PC restarted or shut down while a run worked: put everything back, and that's this run.
 	if (Test-Path -LiteralPath $RunningFile) {
@@ -651,6 +796,7 @@ function Do-Boot($plan) {
 
 	foreach ($d in $worth) {
 		if (Test-SignedIn) { $run.outcome = 'stopped'; $run.why = 'Someone signed in, so it stopped before the next drive.'; break }
+		if (Test-OutOfTime) { $run.outcome = 'stopped'; $run.why = 'It ran out of time as Windows shut down, so it left the next drive for next time.'; break }
 		$r = Compact-Disk $plan $d
 		$run.disks = @($run.disks) + @($r)
 		if ($r.outcome -eq 'stopped') { $run.outcome = 'stopped'; $run.why = $r.why; break }
@@ -664,8 +810,8 @@ function Do-Boot($plan) {
 	$skipped = @($run.disks | Where-Object { $_.outcome -eq 'skipped' })
 	if ($run.outcome -eq 'done' -and $failed.Count) { $run.outcome = 'failed'; $run.why = $failed[0].why }
 	elseif ($run.outcome -eq 'done' -and $skipped.Count -eq $run.disks.Count) { $run.outcome = 'skipped'; $run.why = $skipped[0].why }
-	# Stopped by a sign-in before anything was won: it tries again at the next restart or shutdown (up to maxTries),
-	# armed (and Fast Startup paused) until then.
+	# Stopped (a sign-in, or out of time) before anything was won: it tries again at the next restart or shutdown (up to
+	# maxTries), armed (Fast Startup paused, the service running) until then.
 	$again = $run.outcome -eq 'stopped' -and $run.wonBytes -eq 0
 	if ($again) { $s.tries = [int]$s.tries + 1 }
 	Finish-Run $plan $s $run $t0 (-not $again -or $s.tries -ge [int]$plan.maxTries)
@@ -687,7 +833,8 @@ try {
 		exit 0
 	}
 	$plan = Load-Plan
-	if ($Mode -ne 'Remove' -and (Test-HeiwardGone $plan)) {
+	# Not as Windows shuts down: the service runs it from this folder, which goes with it. Get ready does, within a day.
+	if ($Mode -ne 'Remove' -and $Mode -ne 'Shutdown' -and (Test-HeiwardGone $plan)) {
 		Log 'Heiward is gone from this PC: removing the job'
 		Remove-All $plan
 		exit 0
@@ -695,6 +842,8 @@ try {
 	switch ($Mode) {
 		'SetUp' {
 			Backup-AutoAttach $plan | Out-Null
+			Build-Helpers
+			Register-JobService
 			# Once a day by itself too, so the job goes on (and goes, once Heiward is uninstalled) without Heiward's page.
 			$daily = '<CalendarTrigger><StartBoundary>2026-01-01T13:00:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>'
 			Register-Task $plan.tasks.ready (Task-Xml 'Heiward: gets your Dev Drives ready to win back space at the next restart or shutdown, when enough can come back. Your Heiward may start it; it changes nothing else.' $daily 'Arm' (Sddl $plan 'FRFX') 'PT30M' $true)
@@ -702,8 +851,9 @@ try {
 			Do-Arm $plan
 		}
 		'Arm' { Backup-AutoAttach $plan | Out-Null; Do-Arm $plan }
-		'Boot' { Do-Boot $plan }
-		'Repair' { Repair $plan | Out-Null; Sync-FastStartup (Load-State) (Task-Exists $plan.tasks.restart) }
+		'Shutdown' { Do-Run $plan 'shutdown' }
+		'Boot' { Do-Run $plan 'start' }
+		'Repair' { Repair $plan | Out-Null; Sync-FastStartup (Load-State) (Task-Exists $plan.tasks.restart); Sync-JobService (Task-Exists $plan.tasks.restart) }
 		'Remove' { Remove-All $plan }
 	}
 	exit 0
