@@ -1392,8 +1392,9 @@ function renderDevDrives(d) {
     if (d.worthBytes > 0) {
       const card = el('div', 'devdrives-card');
       card.append(el('div', 'devdrives-offer', 'Win back up to ' + bytes(d.worthBytes) + ' from your Dev Drives at ' + when));
-      card.append(el('p', 'small', 'Windows never gives this space back by itself. Once you turn this on, Heiward does it at ' + when + ', before you sign in: ' +
-        'each Dev Drive is compacted and put back where it was, in a minute or two, and again whenever ' + bytes(d.thresholds.worthBytes) +
+      card.append(el('p', 'small', 'Windows never gives this space back by itself. Once you turn this on, Heiward does it at ' + when + ', once you\'ve signed out: ' +
+        'that takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer, and while each Dev Drive is compacted and put back where it was, the screen says which one and about how long it takes. ' +
+        'It does it again whenever ' + bytes(d.thresholds.worthBytes) +
         ' or more could come back (at most every ' + d.thresholds.everyDays + ' days). ' +
         (!d.atShutdown ? 'Use Restart, not Shut down. ' : d.fastStartup === 'on' ? 'Until then Heiward pauses Windows\' Fast Startup, so that one start is a little slower; it\'s back on after. ' : '') + told));
       const row = el('div', 'devdrives-actions');
@@ -1406,8 +1407,7 @@ function renderDevDrives(d) {
   } else {
     const st = el('ul', 'glance-list');
     if (d.running) st.append(el('li', null, 'Working on your Dev Drives now, or putting one back.'));
-    else if (d.armed) st.append(el('li', null, 'Next: at ' + when + ', up to ' + bytes(d.armedBytes || d.worthBytes) + '. ' + (!d.atShutdown ? 'Use Restart, not Shut down.'
-      : d.fastStartup === 'paused' ? 'Heiward has paused Windows\' Fast Startup until then, so that start is a little slower.' : '')));
+    else if (d.armed) st.append(el('li', null, 'Next: at ' + when + ', up to ' + bytes(d.armedBytes || d.worthBytes) + '. ' + devDrivesArmedNote(d)));
     else if (d.waitsUntilUtc) st.append(el('li', 'muted', 'Next: from ' + shortDate(d.waitsUntilUtc) + ', when enough can come back.'));
     else if (d.worthBytes > 0) st.append(el('li', null, 'Next: at a restart' + (d.atShutdown ? ' or shutdown' : '') + ' soon. Heiward gets it ready within the hour (up to ' + bytes(d.worthBytes) + ').'));
     else st.append(el('li', 'muted', 'Next: once ' + bytes(d.thresholds.worthBytes) + ' or more could come back. Heiward looks every day.'));
@@ -1422,7 +1422,7 @@ function renderDevDrives(d) {
     if (d.wonBytes > (r ? r.wonBytes : 0)) st.append(el('li', 'muted', bytes(d.wonBytes) + ' won back so far.'));
     // An older job, set up by an older Heiward: only an administrator can put this one's in its place.
     if (d.update && !d.running) {
-      const li = el('li', null, 'A newer job comes with this Heiward: a shutdown starts it too, not only a restart. ');
+      const li = el('li', null, 'A newer job comes with this Heiward: it runs as Windows shuts down or restarts, once you\'ve signed out, so signing in quickly can\'t stop it. ');
       li.append(turn({ on: true, update: true }, 'Update it', 'link'), el('span', 'muted', ' Windows asks once for permission.'));
       st.append(li);
     }
@@ -1433,6 +1433,25 @@ function renderDevDrives(d) {
   }
   if (d.error) parts.push(el('p', 'warn-line small', d.error));
   box.replaceChildren(...parts);
+}
+
+/**
+ * What to know while a run is armed. This job runs as Windows shuts down or restarts, once everyone has signed out:
+ * Windows waits for it, about extraMinutes longer (from how fast the runs here went), and its screen says which Dev Drive it's on and about how long that takes.
+ * An older one ran as Windows started, and a sign-in stopped it (the owner's PIN beat it within half a minute,
+ * 2026-12-14): it says so, and asks no one to wait; Update it is beside it.
+ */
+function devDrivesArmedNote(d) {
+  const paused = d.fastStartup === 'paused' ? ' Heiward has paused Windows\' Fast Startup until then, so that start is a little slower.' : '';
+  if (d.afterSignOut) return 'It takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer than usual, and the screen says which Dev Drive it\'s on and about how long that takes: don\'t turn off your PC then.' + paused;
+  if (!d.atShutdown) return 'Until you update it, it runs only as Windows starts after a restart, and signing in stops it.';
+  return 'Until you update it, it runs as Windows starts, and signing in stops it.' + paused;
+}
+
+/** "a minute", "4 minutes": how much longer a shutdown or restart takes for a run (DevDrives.Minutes). */
+function devDrivesMinutes(n) {
+  const m = Math.max(1, Math.round(n || 1));
+  return m === 1 ? 'a minute' : m + ' minutes';
 }
 
 /** When the job runs: at the next restart or shutdown; at the next restart only, for an older job that pauses no Fast Startup. */

@@ -80,7 +80,9 @@ namespace HEI.Agent {
 		public DateTime? StartedUtc { get; set; }
 		public DateTime? EndedUtc { get; set; }
 		public double Seconds { get; set; }
-		/// <summary>"done", "failed", "stopped" (a sign-in, or a restart mid-run), "skipped" or "waited" (someone was signed in already).</summary>
+		/// <summary>"shutdown" (as Windows shut down or restarted: job version 3 on), else as Windows started ("start", or empty from an older job).</summary>
+		public string At { get; set; } = "";
+		/// <summary>"done", "failed", "stopped" (a sign-in, out of time as Windows shut down, or a restart mid-run), "skipped" or "waited" (someone was signed in already).</summary>
 		public string Outcome { get; set; } = "";
 		public string Why { get; set; } = "";
 		public long WonBytes { get; set; }
@@ -126,8 +128,9 @@ namespace HEI.Agent {
 	/// fills, and Windows never shrinks the file when things are deleted: here, 23 GB more than the drive used. Heiward
 	/// measures every attached expandable virtual disk (no elevation: <see cref="Measure"/>), shows it where it shows disk
 	/// space, and offers once to win it back. Turned on (one Windows prompt), it sets up a job in
-	/// %ProgramFiles%\Heiward\Dev Drives that runs as SYSTEM as Windows next starts (after a restart, or a shutdown: it pauses
-	/// Fast Startup while it waits), before anyone signs in: compact.ps1 trims
+	/// %ProgramFiles%\Heiward\Dev Drives that runs as SYSTEM as Windows next shuts down or restarts, once everyone has signed
+	/// out: a service of its own, which Windows waits for then (as Windows started, a quick sign-in beat it). It pauses Fast
+	/// Startup while it waits, so that a shutdown is a whole one. compact.ps1 trims
 	/// each approved disk's free space, detaches it, compacts it read-only and attaches it again as Windows had it, with
 	/// the same volumes at the same letters. It does nothing until the person turns it on, touches only the disks they saw
 	/// and said yes to, runs only when enough would come back, and at most every <see cref="EveryDays"/> days.
@@ -142,6 +145,16 @@ namespace HEI.Agent {
 		public const long MinDiskBytes = 1L << 30;
 		public const int EveryDays = 3, MaxTries = 3;
 		public const string ReadyTask = @"\Heiward\Dev Drives\Get ready", RestartTask = @"\Heiward\Dev Drives\At the next restart";
+		/// <summary>The job's services, this and a step's number (compact.ps1's $ServiceName), which Windows waits for one after another as it shuts down.</summary>
+		public const string ServiceName = "HeiwardDevDrives";
+		/// <summary>A run as Windows shuts down stops compacting after this long, the drive put back first (compact.ps1's $ShutdownMinutes).</summary>
+		public const int ShutdownMinutes = 10;
+		/// <summary>
+		/// How long a disk takes, in seconds for each gigabyte its file holds, until a run on this PC measured its own
+		/// (compact.ps1's $SecondsPerGB); and never less than <see cref="LeastSeconds"/> (its $LeastSeconds).
+		/// </summary>
+		public const double SecondsPerGB = 2;
+		public const int LeastSeconds = 30;
 		/// <summary>"Get ready" asked at most this often, unless a disk needs putting back.</summary>
 		static readonly TimeSpan AskEvery = TimeSpan.FromHours(6);
 		/// <summary>The measure is kept this long: the page asks every 20 seconds, and it doesn't change by the second.</summary>
@@ -235,10 +248,14 @@ namespace HEI.Agent {
 		/// <param name="Current">The version this Heiward carries.</param>
 		/// <param name="FastStartup">Fast Startup is on now.</param>
 		internal sealed record Look(IReadOnlyList<VirtualDisk> Disks, DevDrivesPlan? Plan, DevDrivesState? State, bool Running, DevDrivesNotes Notes, DateTime NowUtc,
-			int? Installed = null, int Current = 2, bool FastStartup = false) {
+			int? Installed = null, int Current = 3, bool FastStartup = false) {
 			public DevDrivesPlan Rules => Plan ?? new DevDrivesPlan();
-			/// <summary>A shutdown starts the job too (version 2 on), not only a restart: the job set up here, or the one turning it on would set up.</summary>
-			public bool AtShutdown => (Plan != null ? Installed ?? 1 : Current) >= 2;
+			/// <summary>The job's version: the one set up here, or the one turning it on would set up.</summary>
+			int Version => Plan != null ? Installed ?? 1 : Current;
+			/// <summary>A shutdown starts the job too (version 2 on), not only a restart.</summary>
+			public bool AtShutdown => Version >= 2;
+			/// <summary>It runs as Windows shuts down or restarts, once everyone has signed out (version 3 on); before, as Windows started, and a quick sign-in stopped it.</summary>
+			public bool AfterSignOut => Version >= 3;
 			/// <summary>The job set up here is older than this Heiward's: the card offers to update it (one Windows prompt).</summary>
 			public bool UpdateReady => Plan != null && (Installed ?? 1) < Current;
 			/// <summary>The job paused Fast Startup while it's armed, and puts it back after.</summary>
@@ -253,6 +270,28 @@ namespace HEI.Agent {
 			public DateTime? WaitsUntilUtc => State?.LastRunUtc is { } last && last.AddDays(Rules.EveryDays) > NowUtc ? last.AddDays(Rules.EveryDays) : null;
 			/// <summary>An approved disk isn't attached although Windows attaches it (or a run stopped mid-disk): the job puts it back.</summary>
 			public bool Missing => Plan != null && (Running || Plan.Disks.Any(f => !Disks.Any(d => d.File.Equals(f, StringComparison.OrdinalIgnoreCase)) && AutoAttached(f)));
+			/// <summary>How much longer the next shutdown or restart takes for the run, in minutes (<see cref="DevDrives.ExtraMinutes"/>).</summary>
+			public int ExtraMinutes => DevDrives.ExtraMinutes(Plan != null ? Worth : Offer, State);
+		}
+
+		/// <summary>Seconds a gigabyte of a disk's file takes, as this PC's runs measured it (compact.ps1's Get-Rate); <see cref="SecondsPerGB"/> before any did.</summary>
+		internal static double Rate(DevDrivesState? state) {
+			var done = (state?.Runs ?? []).SelectMany(r => r.Disks).Where(d => d.Outcome == "done" && d.Seconds > 0 && d.BeforeBytes > 0).ToList();
+			return done.Count > 0 ? done.Sum(d => d.Seconds) / (done.Sum(d => (double)d.BeforeBytes) / (1L << 30)) : SecondsPerGB;
+		}
+
+		/// <summary>
+		/// How much longer a shutdown or restart takes for a run on <paramref name="disks"/>, in whole minutes: each disk's
+		/// time as compact.ps1's Estimate-Seconds has it, together, and never more than a run may take (it stops compacting
+		/// after <see cref="ShutdownMinutes"/>, then puts the drive back). At least a minute.
+		/// </summary>
+		/// <summary>"a minute", "4 minutes".</summary>
+		public static string Minutes(int minutes) => minutes == 1 ? "a minute" : $"{minutes} minutes";
+
+		internal static int ExtraMinutes(IEnumerable<VirtualDisk> disks, DevDrivesState? state) {
+			double rate = Rate(state);
+			double seconds = disks.Sum(d => Math.Max(LeastSeconds, rate * d.FileBytes / (double)(1L << 30)));
+			return (int)Math.Clamp(Math.Ceiling(seconds / 60), 1, ShutdownMinutes + 1);
 		}
 
 		public static Look Now(DateTime? nowUtc = null) => new(Measure(), Plan(), State(), RunningFile(), DevDrivesNotes.Load(), nowUtc ?? DateTime.UtcNow,
@@ -305,12 +344,16 @@ namespace HEI.Agent {
 				running = look.Running,
 				// A shutdown starts it too (the job set up here, or the one turning it on sets up); else a restart only.
 				atShutdown = look.AtShutdown,
+				// It runs as Windows shuts down, once everyone has signed out; else as Windows starts, before anyone signs in.
+				afterSignOut = look.AfterSignOut,
+				// How much longer the next shutdown or restart takes for the run, in minutes: the card says so ahead of time.
+				extraMinutes = look.ExtraMinutes,
 				// The job set up here is older than this Heiward's: the card offers to update it.
 				update = look.UpdateReady,
 				// "paused": the job paused Fast Startup until its run; "on"; "off".
 				fastStartup = look.FastStartupPaused ? "paused" : look.FastStartup ? "on" : "off",
 				lastRun = last == null ? null : new {
-					startedUtc = last.StartedUtc, endedUtc = last.EndedUtc, seconds = last.Seconds, outcome = last.Outcome, why = last.Why, wonBytes = last.WonBytes,
+					startedUtc = last.StartedUtc, endedUtc = last.EndedUtc, seconds = last.Seconds, at = AtOf(last), outcome = last.Outcome, why = last.Why, wonBytes = last.WonBytes,
 					disks = last.Disks.Select(r => new {
 						name = new VirtualDisk(r.File, r.Letters, r.Label, true, 0, 0, 0, 0, 0, "", 0, 0, 0).Name, file = paths ? r.File : null,
 						beforeBytes = r.BeforeBytes, afterBytes = r.AfterBytes, wonBytes = r.WonBytes, seconds = r.Seconds, outcome = r.Outcome, why = r.Why,
@@ -338,7 +381,7 @@ namespace HEI.Agent {
 				armed = look.Armed,
 				armedBytes = look.Armed ? look.State?.ArmedBytes : null,
 				waitsUntilUtc = look.Plan != null && !look.Armed ? look.WaitsUntilUtc : null,
-				lastRun = last == null ? null : new { endedUtc = last.EndedUtc, outcome = last.Outcome, why = last.Why, wonBytes = last.WonBytes, seconds = last.Seconds },
+				lastRun = last == null ? null : new { endedUtc = last.EndedUtc, at = AtOf(last), outcome = last.Outcome, why = last.Why, wonBytes = last.WonBytes, seconds = last.Seconds },
 			};
 		}
 
@@ -360,9 +403,12 @@ namespace HEI.Agent {
 			if (look.Missing)
 				warnings.Add($"{WarningPrefix}a drive Heiward compacts isn't attached as it was. Heiward puts it back within the hour; else restart the PC.");
 			if (look.LastRun is { Outcome: "failed" } failed && failed.EndedUtc is { } ended && look.NowUtc - ended < TimeSpan.FromDays(look.Rules.EveryDays + 1))
-				warnings.Add($"{WarningPrefix}winning back space as Windows started on {ended.ToLocalTime():d MMM HH:mm} didn't work: {failed.Why}");
+				warnings.Add($"{WarningPrefix}winning back space as Windows {(AtOf(failed) == "shutdown" ? "shut down" : "started")} on {ended.ToLocalTime():d MMM HH:mm} didn't work: {failed.Why}");
 			return warnings;
 		}
+
+		/// <summary>When a run was: "shutdown" (as Windows shut down or restarted) or "start" (as Windows started: an older job's runs too).</summary>
+		internal static string AtOf(DevDrivesRun run) => run.At == "shutdown" ? "shutdown" : "start";
 
 		static string Names(IReadOnlyList<VirtualDisk> disks) => disks.Count == 1 ? disks[0].Name : string.Join(", ", disks.Take(disks.Count - 1).Select(d => d.Name)) + " and " + disks[^1].Name;
 
@@ -420,7 +466,8 @@ namespace HEI.Agent {
 
 		/// <summary>A run's notification: what it won back, or why it couldn't; null for a run with nothing to say.</summary>
 		internal static (string Title, string Body)? Told(DevDrivesRun run) => run.Outcome switch {
-			"done" when run.WonBytes > 0 => ($"Won back {Format.Bytes(run.WonBytes)} from your Dev Drives", $"As Windows started, in {Math.Max(1, Math.Round(run.Seconds))} seconds. Your drives are where they were."),
+			"done" when run.WonBytes > 0 => ($"Won back {Format.Bytes(run.WonBytes)} from your Dev Drives",
+				$"As Windows {(AtOf(run) == "shutdown" ? "shut down" : "started")}, in {Math.Max(1, Math.Round(run.Seconds))} seconds. Your drives are where they were."),
 			"failed" => ("Couldn't win back space from your Dev Drives", run.Why + " Your drives are as they were."),
 			"stopped" when run.WonBytes == 0 => ("Dev Drives: tries again at the next restart or shutdown", run.Why),
 			_ => null,
@@ -537,9 +584,9 @@ namespace HEI.Agent {
 			return rc;
 		}
 
-		/// <summary>The job's script and its native code, from hei.exe's own resources.</summary>
+		/// <summary>The job's script, its native code and its service's, from hei.exe's own resources (the script's setup builds the two).</summary>
 		static void WriteJobFiles() {
-			foreach (string name in new[] { "VhdNative.cs", "compact.ps1" }) File.WriteAllBytes(Path.Combine(Folder, name), Resource(name));
+			foreach (string name in new[] { "VhdNative.cs", "service.cs", "compact.ps1" }) File.WriteAllBytes(Path.Combine(Folder, name), Resource(name));
 		}
 
 		/// <summary>
@@ -557,7 +604,7 @@ namespace HEI.Agent {
 			}
 			catch (Exception e) when (e is IOException or UnauthorizedAccessException) { say("Couldn't write the job's files: " + e.Message); return 1; }
 			int rc = RunScript("SetUp", say);
-			if (rc == 0) say("Updated: a shutdown starts it too, not only a restart.");
+			if (rc == 0) say("Updated: it runs as Windows shuts down or restarts now, once you've signed out.");
 			return rc;
 		}
 
@@ -565,8 +612,13 @@ namespace HEI.Agent {
 		public static int TurnOff(Action<string> say) {
 			if (!Elevated()) { say("Turning it off needs administrator rights: Heiward's page asks Windows for them."); return 2; }
 			if (!File.Exists(Path.Combine(Folder, "compact.ps1"))) {
-				// No script to do it: the tasks alone, if any were left.
-				foreach (string task in new[] { RestartTask, ReadyTask }) Schtasks("/Delete", "/TN", task, "/F");
+				// No script to do it: the tasks and the services alone, if any were left, and their names off Windows' list.
+				foreach (string task in new[] { RestartTask, ReadyTask }) Tool("schtasks.exe", "/Delete", "/TN", task, "/F");
+				foreach (string service in JobServices()) {
+					Tool("sc.exe", "stop", service);
+					Tool("sc.exe", "delete", service);
+				}
+				Unlist();
 				say("It was off.");
 				return 0;
 			}
@@ -587,9 +639,9 @@ namespace HEI.Agent {
 			catch (Exception e) when (e is Win32Exception or InvalidOperationException) { say("Couldn't run the job's setup: " + e.Message); return 1; }
 		}
 
-		static void Schtasks(params string[] args) {
+		static void Tool(string exe, params string[] args) {
 			try {
-				var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+				var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, exe)) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
 				foreach (string a in args) psi.ArgumentList.Add(a);
 				using Process p = Process.Start(psi)!;
 				p.WaitForExit(30_000);
@@ -597,7 +649,36 @@ namespace HEI.Agent {
 			catch (Exception e) when (e is Win32Exception or InvalidOperationException) { }
 		}
 
-		/// <summary>One of the job's files, as hei.exe carries it (HEI.Agent.csproj embeds DevDrives\VhdNative.cs and compact.ps1).</summary>
+		/// <summary>Whether <paramref name="name"/> is one of the job's services (compact.ps1's Is-JobService).</summary>
+		internal static bool IsJobService(string name) => Regex.IsMatch(name, "^" + ServiceName + @"\d*$", RegexOptions.IgnoreCase);
+
+		/// <summary>The job's services on this PC, by name.</summary>
+		static string[] JobServices() {
+			try {
+				using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services");
+				return key == null ? [] : [.. key.GetSubKeyNames().Where(IsJobService)];
+			}
+			catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { return []; }
+		}
+
+		/// <summary>The job's names taken off Windows' PreshutdownOrder (compact.ps1's Sync-Order with none), every other left as it is.</summary>
+		internal static string[]? Unlisted(string[]? order) {
+			if (order == null) return null;
+			string[] kept = [.. order.Where(n => !IsJobService(n))];
+			return kept.Length == order.Length ? null : kept;
+		}
+
+		static void Unlist() {
+			try {
+				using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control", writable: true);
+				if (key == null || Unlisted(key.GetValue("PreshutdownOrder") as string[]) is not string[] kept) return;
+				if (kept.Length > 0) key.SetValue("PreshutdownOrder", kept, Microsoft.Win32.RegistryValueKind.MultiString);
+				else key.DeleteValue("PreshutdownOrder", throwOnMissingValue: false);
+			}
+			catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }
+		}
+
+		/// <summary>One of the job's files, as hei.exe carries it (HEI.Agent.csproj embeds DevDrives\VhdNative.cs, service.cs and compact.ps1).</summary>
 		internal static byte[] Resource(string name) {
 			using Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("DevDrives/" + name)
 				?? throw new InvalidOperationException($"This build of Heiward has no {name}.");

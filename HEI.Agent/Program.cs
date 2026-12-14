@@ -453,7 +453,7 @@ dev.SetAction(r => {
 });
 root.Subcommands.Add(dev);
 
-var devDrivesOn = new Option<bool>("--on") { Description = "Turn the job on, as administrator (Windows asks): it then wins the space back at the next restart or shutdown, before you sign in, when enough can come back." };
+var devDrivesOn = new Option<bool>("--on") { Description = "Turn the job on, as administrator (Windows asks): it then wins the space back at the next restart or shutdown, once you've signed out, when enough can come back." };
 var devDrivesOff = new Option<bool>("--off") { Description = "Turn the job off, as administrator: its tasks and its folder in Program Files go." };
 var devDrivesArm = new Option<bool>("--arm") { Description = "Ask the job to get ready now (it arms the next restart or shutdown when enough can come back)." };
 var devDrivesUpdate = new Option<bool>("--update") { Description = "Put this Heiward's job in place of an older one turned on here, as administrator, keeping the drives you said yes to." };
@@ -492,13 +492,14 @@ devDrivesCmd.SetAction(async (r, ct) => {
 			$"{Format.Bytes(d.SlackBytes)} could come back.");
 	long worth = (look.Plan != null ? look.Worth : look.Offer).Sum(d => d.SlackBytes);
 	Console.WriteLine(look.Plan == null
-		? worth > 0 ? $"The job is off: turned on, it would win back up to {Format.Bytes(worth)} at the next restart or shutdown (hei devdrives --on)." : "The job is off, and there's not enough to win back to be worth it."
-		: look.Armed ? $"The job is on, and wins back up to {Format.Bytes(look.State?.ArmedBytes ?? worth)} at the next restart{(look.AtShutdown ? " or shutdown" : "")}." +
+		? worth > 0 ? $"The job is off: turned on, it would win back up to {Format.Bytes(worth)} at the next restart or shutdown, which would take about {DevDrives.Minutes(look.ExtraMinutes)} longer (hei devdrives --on)." : "The job is off, and there's not enough to win back to be worth it."
+		: look.Armed ? $"The job is on, and wins back up to {Format.Bytes(look.State?.ArmedBytes ?? worth)} at the next restart{(look.AtShutdown ? " or shutdown" : "")}" +
+			(look.AfterSignOut ? $", once you've signed out: it takes about {DevDrives.Minutes(look.ExtraMinutes)} longer, and the screen says which Dev Drive it's on and about how long that takes." : ". Until you update it, it runs as Windows starts, and signing in stops it.") +
 			(look.FastStartupPaused ? " Fast Startup is paused until then." : "")
 		: look.WaitsUntilUtc is { } until ? $"The job is on; it ran lately, and waits until {until.ToLocalTime():g}."
 		: worth > 0 ? $"The job is on: it arms the next restart{(look.AtShutdown ? " or shutdown" : "")} within the hour ({Format.Bytes(worth)} could come back)."
 		: "The job is on, and there's not enough to win back now.");
-	if (look.UpdateReady) Console.WriteLine("A newer job comes with this Heiward: a shutdown starts it too, not only a restart (hei devdrives --update).");
+	if (look.UpdateReady) Console.WriteLine("A newer job comes with this Heiward: it runs as Windows shuts down or restarts, once you've signed out, so signing in quickly can't stop it (hei devdrives --update).");
 	if (look.LastRun is { } last)
 		Console.WriteLine($"Last run {last.EndedUtc?.ToLocalTime():g}: {last.Outcome}, {Format.Bytes(last.WonBytes)} won back in {last.Seconds:0.#} s{(last.Why.Length > 0 ? " (" + last.Why + ")" : "")}.");
 	return 0;
