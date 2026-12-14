@@ -309,7 +309,7 @@ namespace HEI.Agent {
 			if (look.Plan == null) {
 				long offer = look.Offer.Sum(d => d.SlackBytes);
 				if (offer > 0)
-					warnings.Add($"{WarningPrefix}{Format.Bytes(offer)} could come back from {Names(look.Offer)}, whose files hold more than they use. Turn it on in Heiward to win it back at the next restart.");
+					warnings.Add($"{WarningPrefix}{Format.Bytes(offer)} could come back from {Names(look.Offer)}, whose files hold more than they use. Turn it on at the top of Heiward's page to win it back at the next restart.");
 				return warnings;
 			}
 			if (look.Missing)
@@ -352,7 +352,7 @@ namespace HEI.Agent {
 					notes.OfferedUtc = look.NowUtc;
 					notes.Save();
 					await Toast.ShowAsync($"Your Dev Drives hold {Format.Bytes(offer)} they don't use",
-						"Windows never gives it back by itself. Heiward can, at your next restart: turn it on from its Drives tab.", ReviewServer.PageUrl(cfg.Port));
+						"Windows never gives it back by itself. Heiward can, at your next restart: turn it on from the top of its page.", ReviewServer.PageUrl(cfg.Port));
 				}
 				return;
 			}

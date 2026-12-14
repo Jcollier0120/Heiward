@@ -20,6 +20,7 @@ const exemptOpen = new Set(); // lower-case folder paths whose exempt subfolders
 const folderSizes = new Map(); // lower-case folder path -> its size on disk, from /api/sizes (see askSizes)
 const FOLD_EXEMPT = 5;        // more exempt subfolders than this fold into one row
 const showKeptHere = new Set(); // lower-case folder paths showing the sets that only keep their original there
+let devDrivesAsked = false;   // the Dev Drives card was asked for from another page: the home page shows it once drawn (openDevDrives)
 
 const KIND = {
   identical: ['identical', 'Identical copies'],
@@ -959,12 +960,12 @@ function tabLabel(name, text, n) {
   if (n) b.append(el('span', 'tab-count', String(n)));
 }
 
-/** A tile: the answer to one of the page's questions, at the top, opening the tab with the rest. */
+/** A tile: the answer to one of the page's questions, at the top, opening the tab with the rest (or doing what open does). */
 function tile(tab, label, value, note, tone) {
   const t = el('button', 'tile' + (tone ? ' tile-' + tone : ''));
   t.append(el('span', 'tile-label', label), el('span', 'tile-value', value));
   if (note) t.append(el('span', 'tile-note', note));
-  t.addEventListener('click', () => pickTab(tab));
+  t.addEventListener('click', typeof tab === 'function' ? tab : () => pickTab(tab));
   return t;
 }
 
@@ -982,6 +983,13 @@ function renderHome(s) {
   const last = s.done.find((d) => d.recycledBytes > 0);
   const tiles = [];
   if (g && g.drives) tiles.push(tile('drives', 'Free space', bytes(g.freeBytes), 'of ' + bytes(g.totalBytes) + ' on ' + count(g.drives, 'drive', 'drives'), g.low.length ? 'caution' : ''));
+  const dd = devDrivesTile(s.devDrives);
+  if (dd) {
+    const t = tile(openDevDrives, 'Dev Drives', dd.value, dd.note, dd.tone);
+    if (dd.act) t.append(el('span', 'tile-act', dd.act));
+    t.title = 'The Dev Drives card, on the Drives tab';
+    tiles.push(t);
+  }
   tiles.push(tile('copies', 'Copies to review', scanned ? count(copies, 'set', 'sets') : '–',
     !scanned ? 'After the first scan' : copies ? bytes(s.totals.reclaimableBytes) + ' to free' + (autoCopies ? ' · ' + autoCopies + (autoCopies === 1 ? ' goes' : ' go') + ' automatically' : '') : 'None: nothing to free', scanned && !copies ? 'success' : ''));
   if (devShown) tiles.push(tile('dev', 'Developer files', s.dev.scannedAtUtc ? bytes(s.dev.totalBytes) : '–',
@@ -999,6 +1007,7 @@ function renderHome(s) {
 
   renderGlance(g);
   renderDevDrives(s.devDrives);
+  if (devDrivesAsked) { devDrivesAsked = false; revealDevDrives(); }
   renderTypes(g);
   const drives = $('drives');
   drives.replaceChildren(...s.drives.map(driveCard));
@@ -1417,6 +1426,56 @@ function renderDevDrives(d) {
   box.replaceChildren(...parts);
 }
 
+/** What the Dev Drives card offers to win back: while the job is off and enough could come back, else 0 (and on a PC without Dev Drives). */
+function devDrivesOffer(d) {
+  return d && !d.on && !d.pending && d.worthBytes > 0 ? d.worthBytes : 0;
+}
+
+/**
+ * The Dev Drives job's tile at the top of the home page, opening its card (the owner, 2026-12-14: the offer at the foot
+ * of the Drives tab went unfound): what could come back while it's off, "Turning it on" while Windows asks, and a quiet
+ * word while it waits for the next restart. Nothing otherwise, nor on a PC without Dev Drives.
+ */
+function devDrivesTile(d) {
+  const offer = devDrivesOffer(d);
+  if (offer) return { value: bytes(offer), note: 'could come back at a restart', act: 'Turn it on', tone: 'offer' };
+  if (!d) return null;
+  if (d.pending === 'on' && d.worthBytes > 0) return { value: bytes(d.worthBytes), note: 'Turning it on: Windows asks for your permission first.', tone: 'offer' };
+  if (d.on && !d.pending && d.armed && !d.running) return { value: 'Up to ' + bytes(d.armedBytes || d.worthBytes), note: 'comes back at the next restart. Use Restart, not Shut down.' };
+  return null;
+}
+
+/** The Dev Drives card on the Drives tab, from its tile, Settings or the Developer area: in view, its Turn on in focus. */
+function openDevDrives() {
+  if (route.view === 'home') { revealDevDrives(); return; }
+  devDrivesAsked = true; // renderHome shows it, once the home page is drawn
+  go(null);
+}
+
+function revealDevDrives() {
+  const box = $('devdrives');
+  if (box.classList.contains('hidden')) return;
+  pickTab('drives');
+  box.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  (box.querySelector('.devdrives-card') || box).classList.add('is-asked');
+  const on = box.querySelector('.devdrives-card .btn');
+  if (on && !on.disabled) on.focus({ preventScroll: true });
+}
+
+/**
+ * Where the Dev Drives job's switch is, for Settings and the Developer area, where it was looked for: one line while
+ * the card offers something to win back, else null.
+ */
+function devDrivesPointer(d) {
+  const offer = devDrivesOffer(d);
+  if (!offer) return null;
+  const line = el('div', 'devdrives-pointer');
+  const show = el('button', 'link', 'Show me');
+  show.addEventListener('click', openDevDrives);
+  line.append(el('span', null, 'Dev Drives: ' + bytes(offer) + ' could come back at a restart, once you turn it on. Its switch is on the Drives tab.'), show);
+  return line;
+}
+
 /** The Duplicates tab's first part: the photos and videos the last scan found, by file type, each type's share. */
 function renderTypes(g) {
   const box = $('types');
@@ -1451,6 +1510,9 @@ function renderTypes(g) {
 // Every switch in one place: how hard scans work, automatic cleanup, the history, developer mode. The
 // rest of settings.json (folders, file types, the AI device) is listed with where to change it.
 function renderSettings(s) {
+  // The Dev Drives job's switch is on its card, on the Drives tab: while it offers something, this says where.
+  const dd = devDrivesPointer(s.devDrives);
+  $('settings-devdrives').replaceChildren(...(dd ? [dd] : []));
   renderScanCard(s);
   renderRemoteCard(s);
   renderAutoCard(s);
@@ -3279,6 +3341,9 @@ function devOverview(dev) {
   // Why a host's pull requests couldn't be read (a sign-in, mostly), once each.
   const problems = [...new Set(Object.values((devPulls && devPulls.repos) || {}).map((r) => r.error).filter(Boolean))];
   for (const p of problems.slice(0, 3)) out.push(el('div', 'dev-banner warn', 'Pull requests: ' + p));
+  // Where the Dev Drives job's switch is, while its card offers something.
+  const dd = devDrivesPointer(state.devDrives);
+  if (dd) out.push(dd);
   if (groups.length) {
     const head = el('div', 'list-head');
     head.append(el('h2', null, 'Repositories'));
