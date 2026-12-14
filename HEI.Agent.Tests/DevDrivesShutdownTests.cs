@@ -181,16 +181,17 @@ public sealed class DevDrivesShutdownTests {
 		// Turned off, or Heiward gone: the service goes before the folder its program is in.
 		string remove = Function(script, "Remove-All");
 		Assert.True(remove.IndexOf("Remove-JobService", StringComparison.Ordinal) < remove.IndexOf("Remove-Item -LiteralPath $Folder", StringComparison.Ordinal));
-		// Set up: the helpers built and the service registered before anything is armed.
+		// Set up: the helpers built before anything is armed; the services come as it arms.
 		int setUp = script.IndexOf("'SetUp' {", StringComparison.Ordinal);
 		Assert.True(setUp > 0);
-		Assert.True(script.IndexOf("Build-Helpers", setUp, StringComparison.Ordinal) < script.IndexOf("Register-JobService", setUp, StringComparison.Ordinal));
-		Assert.True(script.IndexOf("Register-JobService", setUp, StringComparison.Ordinal) < script.IndexOf("Do-Arm $plan", setUp, StringComparison.Ordinal));
-		// Its program is replaced only while it doesn't run.
+		Assert.True(script.IndexOf("Build-Helpers", setUp, StringComparison.Ordinal) < script.IndexOf("Do-Arm $plan", setUp, StringComparison.Ordinal));
+		Assert.DoesNotContain("Register-JobService", script);
+		// Their program is replaced only while none of them runs.
 		string build = Function(script, "Build-Helpers");
 		Assert.True(build.IndexOf("Stop-JobService", StringComparison.Ordinal) < build.IndexOf("$ServiceExe 'ConsoleApplication'", StringComparison.Ordinal));
-		// A run stopping already (as Windows shuts down) is never stopped from within: only a running service is.
-		Assert.Contains("if ($svc.Status -eq 'Running') { ScExe stop $ServiceName", Function(script, "Sync-JobService"));
+		Assert.Contains("foreach ($svc in Get-JobServices) { Stop-StepService $svc.Name }", Function(script, "Stop-JobService"));
+		// A step stopping already (as Windows shuts down) is never stopped from within: only a running service is.
+		Assert.Contains("if ($svc.Status -eq 'Running') { Stop-StepService $n }", Function(script, "Remove-StepService"));
 		// Never "Sc": PowerShell's alias for Set-Content would run instead.
 		Assert.DoesNotMatch(new Regex(@"(?m)^\s*function Sc\b"), script);
 	}
@@ -198,7 +199,7 @@ public sealed class DevDrivesShutdownTests {
 	[Fact]
 	public void AsWindowsShutsDown_TheServiceRunsTheScriptsShutdown_WhichRunsWhenArmed_WithTimeToSpare() {
 		string script = Script;
-		Assert.Contains("'Shutdown' { Do-Run $plan }", script);
+		Assert.Contains("'Shutdown' { Do-Run $plan $Step }", script);
 		Assert.Contains("'Boot' { Do-Boot $plan }", script);
 		Assert.Contains("[ValidateSet('SetUp', 'Arm', 'Shutdown', 'Boot', 'Repair', 'Remove', 'Measure')]", script);
 		// As Windows starts, nothing is compacted: someone may sign in any moment. Only what a cut-short run left is put back.
@@ -207,19 +208,24 @@ public sealed class DevDrivesShutdownTests {
 		Assert.DoesNotContain("Do-Run", boot);
 		Assert.Contains("Repair $plan", boot);
 		// A run as Windows shut down that leaves it armed isn't counted again as Windows starts.
-		Assert.Contains("if (-not $disarm) { $s.ranAtShutdownUtc = Iso (Now) }", Function(script, "Do-Run"));
+		Assert.Contains("if (-not $disarm) { $s.ranAtShutdownUtc = Iso (Now) }", Function(script, "Finish-Shutdown"));
 		Assert.Contains("if ($s.ranAtShutdownUtc) {", boot);
+		// A run whose last step didn't come is finished as Windows starts.
+		Assert.Contains("Finish-Shutdown $plan $s", boot);
 		string run = Function(script, "Do-Run");
 		Assert.Contains("if (-not (Task-Exists $plan.tasks.restart)) {", run);
 		Assert.Contains("$script:ShuttingDown = $true", run);
-		Assert.Contains("$script:Until = (Get-Date).AddMinutes($ShutdownMinutes)", run);
-		Assert.Contains("if (Test-OutOfTime) {", run);
+		// The run's time, from when its first step started: every step stops compacting then.
+		Assert.Contains("untilUtc = (Iso ((Now).AddMinutes($ShutdownMinutes)))", Function(script, "Start-Run"));
+		Assert.Contains("$script:Until = [datetime]::Parse([string]$s.run.untilUtc).ToLocalTime()", run);
+		Assert.Contains("elseif (Test-OutOfTime) {", run);
+		Assert.Contains("if ($last) { Finish-Shutdown $plan $s }", run);
 		Assert.Contains("(Test-SignedIn) -or (Test-OutOfTime)", Function(script, "Compact-Disk"));
 		// Not removed from within its own run (its program is in the folder): Get ready does that.
 		Assert.Contains("$Mode -ne 'Shutdown' -and (Test-HeiwardGone $plan)", script);
 
 		string service = System.Text.Encoding.UTF8.GetString(DevDrives.Resource("service.cs"));
-		Assert.Contains("\"\\\" -Mode Shutdown\"", service);
+		Assert.Contains("\"\\\" -Mode Shutdown -Step \"", service);
 		Assert.Contains("Path.Combine(folder, \"compact.ps1\")", service);
 		Assert.Contains("AcceptStop | AcceptPreshutdown", service);
 		Assert.Contains("ChangeServiceConfig2W(service, 7 /* SERVICE_CONFIG_PRESHUTDOWN_INFO */", service);
@@ -286,9 +292,9 @@ public sealed class DevDrivesShutdownTests {
 	public void WhileArmed_TheCardSaysHowMuchLongerAShutdownTakes_AndAsksNoOneToWaitAtTheSignInScreen() {
 		Engine js = PageEngine();
 		js.Execute(ThePage.Function(ThePage.Asset("app.js").ReplaceLineEndings("\n"), "devDrivesMinutes"));
-		Assert.Equal("It takes about 3 minutes longer than usual, and the screen says how it's going: don't turn off your PC then. Heiward has paused Windows' Fast Startup until then, so that start is a little slower.",
+		Assert.Equal("It takes about 3 minutes longer than usual, and the screen says which Dev Drive it's on and about how long that takes: don't turn off your PC then. Heiward has paused Windows' Fast Startup until then, so that start is a little slower.",
 			ArmedNote(js, afterSignOut: true, atShutdown: true, fastStartup: "paused"));
-		Assert.Equal("It takes about a minute longer than usual, and the screen says how it's going: don't turn off your PC then.", ArmedNote(js, afterSignOut: true, atShutdown: true, fastStartup: "off", extraMinutes: 1));
+		Assert.Equal("It takes about a minute longer than usual, and the screen says which Dev Drive it's on and about how long that takes: don't turn off your PC then.", ArmedNote(js, afterSignOut: true, atShutdown: true, fastStartup: "off", extraMinutes: 1));
 		// Older jobs, until they're updated: what they do, and no one asked to wait.
 		Assert.Equal("Until you update it, it runs as Windows starts, and signing in stops it. Heiward has paused Windows' Fast Startup until then, so that start is a little slower.",
 			ArmedNote(js, afterSignOut: false, atShutdown: true, fastStartup: "paused"));
@@ -297,7 +303,7 @@ public sealed class DevDrivesShutdownTests {
 		string card = ThePage.Function(page, "renderDevDrives");
 		Assert.Contains("'Next: at ' + when + ', up to ' + bytes(d.armedBytes || d.worthBytes) + '. ' + devDrivesArmedNote(d)", card);
 		// Ahead of turning it on, too: how much longer.
-		Assert.Contains("'that takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer, and the screen says how it\\'s going", card);
+		Assert.Contains("'that takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer, and while each Dev Drive is compacted and put back where it was, the screen says which one and about how long it takes. '", card);
 		Assert.Contains("'A newer job comes with this Heiward: it runs as Windows shuts down or restarts, once you\\'ve signed out, so signing in quickly can\\'t stop it. '", card);
 		foreach (string words in new[] { "sign-in screen", "Wait a minute", "minute or two" })
 			Assert.DoesNotContain(words, card + ThePage.Function(page, "devDrivesArmedNote"));

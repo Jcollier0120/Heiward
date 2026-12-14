@@ -13,20 +13,23 @@
 //     along with VideoDuplicateFinder.  If not, see <http://www.gnu.org/licenses/>.
 // */
 //
-// The Dev Drives job's service, HeiwardDevDrives.exe. compact.ps1 builds it from this file when the job is set up (as
-// administrator), with Windows PowerShell's own compiler, into the job's folder. That compiler is C# 5, as for
+// The Dev Drives job's service program, HeiwardDevDrives.exe. compact.ps1 builds it from this file when the job is set up
+// (as administrator), with Windows PowerShell's own compiler, into the job's folder. That compiler is C# 5, as for
 // VhdNative.cs: no $"", no ?., no => members, no nameof, no "when" on a catch, no out var. hei.exe doesn't build it;
 // HEI.Agent.Tests does, to keep it so.
 //
-// Windows starts it only while a run is armed, and it does nothing then. As Windows shuts down or restarts, once everyone
-// has signed out and before it stops its services, Windows tells it so (SERVICE_CONTROL_PRESHUTDOWN) and waits for it, as
-// it does for its own updates: it runs compact.ps1 -Mode Shutdown from its own folder, and tells Windows to keep waiting
-// while that works, up to WaitMinutes.
+// One service for each step of a run, a drive each (HeiwardDevDrives1, 2, ...), all of them this program: its step is
+// its command line ("HeiwardDevDrives.exe" 2). Windows starts them only while a run is armed, and they do nothing then.
+// As Windows shuts down or restarts, once everyone has signed out and before it stops its services, Windows tells each so
+// (SERVICE_CONTROL_PRESHUTDOWN) and waits for it, as it does for its own updates: one after another, in the order
+// compact.ps1 lists them at the end of PreshutdownOrder. Each runs compact.ps1 -Mode Shutdown -Step <its step> from its
+// own folder, and tells Windows to keep waiting while that works, up to WaitMinutes.
 //
-// What the screen says meanwhile: with "Display highly detailed status messages" on (VerboseStatus, which compact.ps1
-// turns on only while a run is armed, and puts back after), Windows names the service it is waiting for as it shuts down.
-// So while the run works, the service's name is what it is doing: first Starting, then each line compact.ps1 writes to
-// status.txt beside it ("D: Dev Projects (1 of 2): compacting, 40%. About 3 minutes left."), and DisplayName again after.
+// What the screen says meanwhile: with "Display highly detailed status messages" on (which compact.ps1 turns on only while
+// a run is armed), Windows shows the name of the service it asks, as it asks it, and keeps showing it while it waits. So
+// compact.ps1 names each step's service before Windows asks it: which drive, and about how long it takes. A service that
+// renames itself while Windows waits for it changes nothing on the screen (tested on this job's first PC, 2026-12-14), so
+// this program never does.
 #pragma warning disable 1591
 
 using System;
@@ -39,14 +42,8 @@ using System.Threading;
 
 namespace HeiDevDrives {
 	public static class Service {
-		/// <summary>How long Windows waits for a run as it shuts down, at most (its own default is 10 seconds). The run stops compacting well before.</summary>
+		/// <summary>How long Windows waits for a step as it shuts down, at most (its own default is 10 seconds). The run stops compacting well before.</summary>
 		public const int WaitMinutes = 20;
-		/// <summary>Its name in Windows' list of services (compact.ps1's $ServiceDisplayName), and again after a run.</summary>
-		public const string DisplayName = "Heiward Dev Drives";
-		/// <summary>Its name, and so what the screen says, as a run starts, until compact.ps1 says more.</summary>
-		public const string Starting = "Heiward is giving back Dev Drive space. Don't turn off your PC.";
-		/// <summary>The file beside it where compact.ps1 says how the run is going: one line, which becomes its name.</summary>
-		public const string StatusFile = "status.txt";
 
 		const int OwnProcess = 0x10, StateStopped = 1, StateStopPending = 3, StateRunning = 4;
 		const int AcceptStop = 0x1, AcceptPreshutdown = 0x100;
@@ -76,9 +73,6 @@ namespace HeiDevDrives {
 		static extern bool ChangeServiceConfig2W(IntPtr service, int level, ref int info);
 		[DllImport("advapi32.dll", SetLastError = true)]
 		static extern bool QueryServiceConfig2W(IntPtr service, int level, ref int info, int size, out int needed);
-		[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-		static extern bool ChangeServiceConfigW(IntPtr service, int type, int start, int errorControl, string binaryPath, string loadOrderGroup,
-			IntPtr tagId, string dependencies, string startName, string password, string displayName);
 		[DllImport("advapi32.dll")]
 		static extern bool CloseServiceHandle(IntPtr handle);
 		[DllImport("kernel32.dll")]
@@ -94,9 +88,13 @@ namespace HeiDevDrives {
 		static IntPtr statusHandle;
 		static int checkPoint;
 		static volatile bool shuttingDown;
-		static string name = "HeiwardDevDrives";
+		static string name = "HeiwardDevDrives1";
+		static int step = 1;
 
 		public static int Main(string[] args) {
+			// Its step, from its command line: the first when there's none.
+			int n;
+			if (args.Length > 0 && int.TryParse(args[0], NumberStyles.None, CultureInfo.InvariantCulture, out n) && n >= 1) step = n;
 			var table = new TableEntry[2];
 			// Its own process: Windows doesn't read the name, but it mustn't be null.
 			table[0].Name = Marshal.StringToHGlobalUni("");
@@ -182,21 +180,18 @@ namespace HeiDevDrives {
 		}
 
 		/// <summary>
-		/// compact.ps1 -Mode Shutdown, from this program's folder, with Windows waiting: until it's done, or out of time. Not
-		/// at all unless Windows waits as long as asked: cut short, a run could leave a drive detached until Windows starts.
+		/// compact.ps1 -Mode Shutdown -Step <see cref="step"/>, from this program's folder, with Windows waiting: until it's
+		/// done, or out of time. Not at all unless Windows waits as long as asked: cut short, a run could leave a drive
+		/// detached until Windows starts.
 		/// </summary>
 		static void RunJob() {
 			int granted = GrantedMinutes();
 			if (granted < WaitMinutes) { Log("Windows waits " + granted + " minutes for it as it shuts down, not " + WaitMinutes + ": no run now, the next start of Windows has it"); return; }
 			string folder = AppDomain.CurrentDomain.BaseDirectory;
 			string ps = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-			string status = Path.Combine(folder, StatusFile);
 			DateTime until = DateTime.UtcNow.AddMinutes(WaitMinutes - 1);
-			try { File.Delete(status); } catch (Exception) { }
-			string shown = Starting;
-			Show(shown);
 			try {
-				var psi = new ProcessStartInfo(ps, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + Path.Combine(folder, "compact.ps1") + "\" -Mode Shutdown");
+				var psi = new ProcessStartInfo(ps, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + Path.Combine(folder, "compact.ps1") + "\" -Mode Shutdown -Step " + step.ToString(CultureInfo.InvariantCulture));
 				psi.UseShellExecute = false;
 				psi.CreateNoWindow = true;
 				psi.WorkingDirectory = folder;
@@ -204,62 +199,18 @@ namespace HeiDevDrives {
 					while (!p.WaitForExit(2000)) {
 						if (DateTime.UtcNow > until) { Log("the run went on past " + (WaitMinutes - 1) + " minutes: Windows goes on shutting down"); return; }
 						Report(StateStopPending, 0, 60000);
-						string line = ReadStatus(status);
-						if (line != null && line != shown) { shown = line; Show(line); }
 					}
 					if (p.ExitCode != 0) Log("the run as Windows shut down ended with exit " + p.ExitCode);
 				}
 			}
 			catch (Exception e) { Log("couldn't start the run as Windows shut down: " + e.Message); }
-			finally { Show(DisplayName); }
-		}
-
-		/// <summary>compact.ps1's line in status.txt: null while there's none, or it can't be read just now.</summary>
-		static string ReadStatus(string path) {
-			try {
-				if (!File.Exists(path)) return null;
-				string line = File.ReadAllText(path, Encoding.UTF8).Trim();
-				int end = line.IndexOfAny(new[] { '\r', '\n' });
-				if (end >= 0) line = line.Substring(0, end);
-				return line.Length == 0 ? null : line;
-			}
-			catch (Exception) { return null; }
-		}
-
-		static bool showWorked, showFailed;
-
-		/// <summary>
-		/// Makes <paramref name="text"/> its name (Windows allows 256 characters), which the screen shows while Windows
-		/// waits for it as it shuts down. Says in the log the first time it works, and the first time it doesn't.
-		/// </summary>
-		static void Show(string text) {
-			if (text.Length > 255) text = text.Substring(0, 255);
-			int error = 0;
-			IntPtr manager = OpenSCManagerW(null, null, 0x1 /* SC_MANAGER_CONNECT */);
-			if (manager == IntPtr.Zero) error = Marshal.GetLastWin32Error();
-			else {
-				try {
-					IntPtr service = OpenServiceW(manager, name, 0x2 /* SERVICE_CHANGE_CONFIG */);
-					if (service == IntPtr.Zero) error = Marshal.GetLastWin32Error();
-					else {
-						try {
-							const int NoChange = -1; // SERVICE_NO_CHANGE
-							if (!ChangeServiceConfigW(service, NoChange, NoChange, NoChange, null, null, IntPtr.Zero, null, null, null, text)) error = Marshal.GetLastWin32Error();
-						}
-						finally { CloseServiceHandle(service); }
-					}
-				}
-				finally { CloseServiceHandle(manager); }
-			}
-			if (error == 0 && !showWorked && text != DisplayName) { showWorked = true; Log("the screen says: " + text); }
-			if (error != 0 && !showFailed) { showFailed = true; Log("couldn't say on the screen how it's going: " + error); }
 		}
 
 		/// <summary>A line in the job's log, beside compact.ps1's own.</summary>
 		static void Log(string line) {
 			try {
 				string at = DateTime.UtcNow.ToString("yyyy'-'MM'-'dd'T'HH':'mm':'ss'Z'", CultureInfo.InvariantCulture);
-				File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "log.txt"), at + " [Service] " + line + "\r\n", new UTF8Encoding(false));
+				File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "log.txt"), at + " [Service " + step.ToString(CultureInfo.InvariantCulture) + "] " + line + "\r\n", new UTF8Encoding(false));
 			}
 			catch (Exception) { }
 		}

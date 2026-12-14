@@ -1393,7 +1393,7 @@ function renderDevDrives(d) {
       const card = el('div', 'devdrives-card');
       card.append(el('div', 'devdrives-offer', 'Win back up to ' + bytes(d.worthBytes) + ' from your Dev Drives at ' + when));
       card.append(el('p', 'small', 'Windows never gives this space back by itself. Once you turn this on, Heiward does it at ' + when + ', once you\'ve signed out: ' +
-        'that takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer, and the screen says how it\'s going while each Dev Drive is compacted and put back where it was. ' +
+        'that takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer, and while each Dev Drive is compacted and put back where it was, the screen says which one and about how long it takes. ' +
         'It does it again whenever ' + bytes(d.thresholds.worthBytes) +
         ' or more could come back (at most every ' + d.thresholds.everyDays + ' days). ' +
         (!d.atShutdown ? 'Use Restart, not Shut down. ' : d.fastStartup === 'on' ? 'Until then Heiward pauses Windows\' Fast Startup, so that one start is a little slower; it\'s back on after. ' : '') + told));
@@ -1437,13 +1437,13 @@ function renderDevDrives(d) {
 
 /**
  * What to know while a run is armed. This job runs as Windows shuts down or restarts, once everyone has signed out:
- * Windows waits for it, about extraMinutes longer (from how fast the runs here went), and its screen says how it's going.
+ * Windows waits for it, about extraMinutes longer (from how fast the runs here went), and its screen says which Dev Drive it's on and about how long that takes.
  * An older one ran as Windows started, and a sign-in stopped it (the owner's PIN beat it within half a minute,
  * 2026-12-14): it says so, and asks no one to wait; Update it is beside it.
  */
 function devDrivesArmedNote(d) {
   const paused = d.fastStartup === 'paused' ? ' Heiward has paused Windows\' Fast Startup until then, so that start is a little slower.' : '';
-  if (d.afterSignOut) return 'It takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer than usual, and the screen says how it\'s going: don\'t turn off your PC then.' + paused;
+  if (d.afterSignOut) return 'It takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer than usual, and the screen says which Dev Drive it\'s on and about how long that takes: don\'t turn off your PC then.' + paused;
   if (!d.atShutdown) return 'Until you update it, it runs only as Windows starts after a restart, and signing in stops it.';
   return 'Until you update it, it runs as Windows starts, and signing in stops it.' + paused;
 }

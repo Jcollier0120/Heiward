@@ -9,35 +9,44 @@
 # person saw on the card and said yes to.
 #
 #   -Mode SetUp    (Heiward's setup, as administrator, also when it updates these files): builds its helpers (the native
-#                  code, and the service, from the files beside it), registers the service and "Get ready", then arms as below.
+#                  code, and the services' program, from the files beside it), registers "Get ready", then arms as below.
 #   -Mode Arm      ("Get ready", as SYSTEM, daily; the person's Heiward may start it, nothing more): puts back anything a run
 #                  left undone, then arms the next shutdown or restart if enough could come back and the last run was long
-#                  enough ago: starts the service, and registers the one-time task for the next start of Windows.
-#   -Mode Shutdown (the service, as SYSTEM, as Windows shuts down or restarts, once everyone has signed out; Windows waits
-#                  for it): for each disk, biggest first: trim its free space while attached, detach it, attach it
-#                  read-only, compact it, detach it, attach it again as Windows had it. Stops compacting after
-#                  $ShutdownMinutes, the drive put back first. Says on the screen how it's going (Say). Then disarms.
+#                  enough ago: plans a step for each disk, starts a service for each, and registers the one-time task for
+#                  the next start of Windows.
+#   -Mode Shutdown (step <Step>'s service, as SYSTEM, as Windows shuts down or restarts, once everyone has signed out;
+#                  Windows waits for it, and asks the steps one after another): that step's disk: trim its free space
+#                  while attached, detach it, attach it read-only, compact it, detach it, attach it again as Windows had
+#                  it. The first step to run starts the run, the last finishes it and disarms. Stops compacting
+#                  $ShutdownMinutes after the run started, the drive put back first. As a step ends, it names the next
+#                  step's service for the screen (Name-Next).
 #   -Mode Boot     (that task, as SYSTEM, as Windows starts): puts back what a run cut short left undone (the power went
 #                  mid-run, say). It never compacts as Windows starts: someone may sign in any moment, and their drives
 #                  must be there. If Windows shut down without the run (the power went), it waits for the next shutdown
 #                  or restart, up to maxTries times.
 #   -Mode Repair   puts back AutoAttachVirtualDisks entries and attaches approved disks that aren't (and Fast Startup, the
-#                  detailed status messages and the service, when nothing is armed).
+#                  detailed status messages and the services, when nothing is armed).
 #   -Mode Remove   (turning it off, as administrator): repairs, puts Fast Startup and the detailed status messages back,
-#                  then removes the service, both tasks and this folder.
+#                  then removes the services, both tasks and this folder.
 #   -Mode Measure  prints the attached virtual disks as JSON.
 #
 # Why as Windows shuts down: as Windows starts, a person signing in within half a minute (a PIN, a face) beat the run
 # every time, and nothing on Windows Home holds the sign-in screen for it (a startup script needs Group Policy's script
 # extension, which Home leaves out). As Windows shuts down or restarts, everyone has signed out already, and Windows waits
-# for a service that asks (SERVICE_CONTROL_PRESHUTDOWN, as it does for its own updates) on every edition. The service,
-# HeiwardDevDrives.exe, is built from service.cs at setup; Windows starts it only while a run is armed.
+# for a service that asks (SERVICE_CONTROL_PRESHUTDOWN, as it does for its own updates) on every edition. The services,
+# HeiwardDevDrives1, 2, ... (one program, HeiwardDevDrives.exe, built from service.cs at setup), are there only while a
+# run is armed.
 #
-# What the screen says meanwhile: Windows names the service it's waiting for as it shuts down when "Display highly
-# detailed status messages" is on (VerboseStatus). While a run is armed it's on, and put back after, as Fast Startup is
-# (below); the service's name is then what the run is doing (Say writes it to status.txt, the service shows it), so the
-# screen says it's Heiward giving back Dev Drive space, not to turn off the PC, which drive, how far along, and about
-# how long is left.
+# What the screen says meanwhile: with "Display highly detailed status messages" on (VerboseStatus), Windows shows the
+# name of the service it asks as it shuts down, as it asks it, and keeps it while it waits; a name changed while it waits
+# never reaches the screen. Windows waits for the services listed in PreshutdownOrder one after another (Windows Update's
+# first). So while a run is armed, each disk has a service of its own, listed in order at the end of PreshutdownOrder,
+# whose name is its step's line (Step-Line): "Heiward is giving back Dev Drive space. Don't turn off your PC. D: Dev
+# Projects (1 of 2), about 4 minutes." Each is named as the job arms, at the speed measured so far, and the next step's
+# again as a step ends, at the speed just measured. Detailed status messages are on, and the names listed, only while a
+# run is armed, and put back after, as Fast Startup is (below): only the job's own names are ever taken off the list.
+# Tested on this job's first PC (2026-12-14): the screen showed each listed service's name, set before Windows asked it,
+# for as long as Windows waited for it, and no change of name made while it waited.
 #
 # Never leaves a drive missing when someone signs in: no one signs in while Windows shuts down, and as Windows starts a
 # sign-in that starts mid-run stops it, the disk attached again first. On any failure the disk is attached again
@@ -52,6 +61,8 @@ param(
 	[ValidateSet('SetUp', 'Arm', 'Shutdown', 'Boot', 'Repair', 'Remove', 'Measure')]
 	[string]$Mode = 'Boot',
 	[string]$Folder = $PSScriptRoot,
+	# The step a service runs as Windows shuts down (the Shutdown mode): 1 for the first.
+	[int]$Step = 1,
 	# Tests on scratch disks only: a file whose being there stands for someone signing in, in place of Windows' sessions.
 	[string]$SignInFile = ''
 )
@@ -61,16 +72,16 @@ $ErrorActionPreference = 'Stop'
 # (2: a shutdown starts it too; 3: it runs as Windows shuts down or restarts, once everyone has signed out).
 $JobVersion = 3
 $AutoAttach = 'HKLM:\SYSTEM\CurrentControlSet\Control\AutoAttachVirtualDisks'
-# The service Windows waits for as it shuts down (service.cs), built into this folder at setup.
+# The services Windows waits for as it shuts down, a step each: this and the step's number (HeiwardDevDrives1, 2, ...),
+# all the program built into this folder at setup (service.cs).
 $ServiceName = 'HeiwardDevDrives'
 $ServiceExe = Join-Path $Folder 'HeiwardDevDrives.exe'
-# Its name in Windows' list of services (service.cs's DisplayName); while a run works, its name is what the run is doing.
-$ServiceDisplayName = 'Heiward Dev Drives'
-# Where the run says how it's going, for the service to show (service.cs's StatusFile and Starting).
-$StatusFile = Join-Path $Folder 'status.txt'
+# Where Windows keeps PreshutdownOrder: the services it waits for one after another as it shuts down.
+$OrderKey = 'HKLM:\SYSTEM\CurrentControlSet\Control'
+# How each step's line, its service's name, begins (Step-Line).
 $Showing = "Heiward is giving back Dev Drive space. Don't turn off your PC."
-# A run as Windows shuts down stops compacting after this long, the drive put back first (Windows waits up to 20 minutes:
-# service.cs's WaitMinutes).
+# A run as Windows shuts down stops compacting this long after it started, the drive put back first (Windows waits up to
+# 20 minutes for each step: service.cs's WaitMinutes).
 $ShutdownMinutes = 10
 # How long a disk takes, a second for each gigabyte its file holds times this, until a run here measured its own
 # (DevDrives.cs's SecondsPerGB): what the screen says is left, and the card how much longer a shutdown takes.
@@ -157,7 +168,7 @@ function Load-Plan {
 function Load-State {
 	$s = Read-Json $StateFile
 	if (-not $s) { $s = [pscustomobject]@{} }
-	foreach ($name in 'armedUtc', 'armedBytes', 'armedFiles', 'tries', 'lastRunUtc', 'runs', 'fastStartupWas', 'fastStartupPausedUtc', 'detailsSetUtc', 'detailsWas', 'ranAtShutdownUtc') {
+	foreach ($name in 'armedUtc', 'armedBytes', 'armedFiles', 'tries', 'lastRunUtc', 'runs', 'fastStartupWas', 'fastStartupPausedUtc', 'detailsSetUtc', 'detailsWas', 'ranAtShutdownUtc', 'steps', 'run') {
 		if (-not ($s.PSObject.Properties.Name -contains $name)) { $s | Add-Member -NotePropertyName $name -NotePropertyValue $null }
 	}
 	if ($null -eq $s.tries) { $s.tries = 0 }
@@ -223,8 +234,8 @@ function Get-Details {
 	try { return [int](Get-ItemProperty -LiteralPath $PolicyKey -Name VerboseStatus -ErrorAction Stop).VerboseStatus } catch { return $null }
 }
 
-# Turns on "Display highly detailed status messages" while the job is armed, so the screen names the service, whose name
-# says how the run is going. Noted first, as Fast Startup is: only what the job changed is put back.
+# Turns on "Display highly detailed status messages" while the job is armed, so the screen names the service Windows waits
+# for, whose name is its step's line. Noted first, as Fast Startup is: only what the job changed is put back.
 function Show-Details($s) {
 	if ($s.detailsSetUtc) { return } # on already, by this job: whatever it is now is the person's
 	$was = Get-Details
@@ -260,10 +271,11 @@ function Sync-Details($s, [bool]$armed) {
 	if ($armed) { Show-Details $s } else { Hide-Details $s }
 }
 
-# How long a disk takes, in seconds: at the speed this PC's runs measured (each disk's seconds for its file's size), else
-# $SecondsPerGB; never less than $LeastSeconds. As DevDrives.cs's Seconds, for the card.
+# How long a disk takes, in seconds: at the speed this PC's runs measured (each disk's seconds for its file's size; the
+# disks of the run working now too), else $SecondsPerGB; never less than $LeastSeconds. As DevDrives.cs's Seconds, for
+# the card.
 function Get-Rate($s) {
-	$done = @(@($s.runs) | ForEach-Object { @($_.disks) } | Where-Object { $_ -and $_.outcome -eq 'done' -and [double]$_.seconds -gt 0 -and [long]$_.beforeBytes -gt 0 })
+	$done = @(@(@($s.run) + @($s.runs) | Where-Object { $_ }) | ForEach-Object { @($_.disks) } | Where-Object { $_ -and $_.outcome -eq 'done' -and [double]$_.seconds -gt 0 -and [long]$_.beforeBytes -gt 0 })
 	if (-not $done.Count) { return [double]$SecondsPerGB }
 	$seconds = ($done | Measure-Object seconds -Sum).Sum
 	$gb = ($done | Measure-Object beforeBytes -Sum).Sum / 1GB
@@ -272,28 +284,63 @@ function Get-Rate($s) {
 
 function Estimate-Seconds($d, [double]$rate) { return [math]::Max([double]$LeastSeconds, $rate * $d.FileBytes / 1GB) }
 
-# What's left, as the screen says it.
-function Left-Text([double]$seconds) {
-	if ($seconds -lt 60) { return 'Less than a minute left.' }
+# How long a step takes, as the screen says it.
+function Time-Text([double]$seconds) {
+	if ($seconds -lt 60) { return 'less than a minute' }
 	$m = [int][math]::Ceiling($seconds / 60)
-	if ($m -eq 1) { return 'About a minute left.' }
-	return "About $m minutes left."
+	if ($m -eq 1) { return 'about a minute' }
+	return "about $m minutes"
 }
 
-# The run's line for the screen, as Windows shuts down: what it's doing on this disk, and about how long is left (this
-# disk's <left> seconds, and the disks after it), never past when it stops compacting. The service shows it as its name.
-$script:Ahead = 0.0
-$script:Saying = ''
-function Say([string]$what, [double]$left) {
-	if (-not $script:ShuttingDown) { return }
-	$total = [math]::Max(0.0, $left) + $script:Ahead
-	$most = ($script:Until - (Get-Date)).TotalSeconds + 30
-	if ($total -gt $most) { $total = [math]::Max(0.0, $most) }
-	$line = "$Showing $($script:Saying)$what. $(Left-Text $total)"
-	try {
-		[IO.File]::WriteAllText("$StatusFile.tmp", $line, (New-Object Text.UTF8Encoding $false))
-		Move-Item -LiteralPath "$StatusFile.tmp" -Destination $StatusFile -Force
-	} catch { }
+# The name of the service of step <i> (from 0) of <count>, which the screen shows while Windows waits for it: that it's
+# Heiward, not to turn off the PC, which drive, and about how long the step takes (<seconds>; none: it only finishes up).
+# Windows allows a service's name 256 characters: a long drive name is cut.
+function Step-Line([string]$name, [int]$i, [int]$count, $seconds) {
+	$tail = if ($count -gt 1) { " ($($i + 1) of $count), " } else { ', ' }
+	$tail += if ($null -eq $seconds) { 'finishing up.' } else { "$(Time-Text $seconds)." }
+	$room = 255 - $Showing.Length - 1 - $tail.Length
+	if ($name.Length -gt $room) { $name = $name.Substring(0, [math]::Max(1, $room - 3)) + '...' }
+	return "$Showing $name$tail"
+}
+
+# A disk as the screen names it: its drive letters and label ("D: Dev Projects"), else its file's name.
+function Disk-Name($d) {
+	$desc = Describe-Disk $d
+	$name = (@(@($desc.letters | ForEach-Object { $_.TrimEnd('\') }) -join ', ') + @($desc.label) | Where-Object { $_ }) -join ' '
+	if (-not $name) { $name = [IO.Path]::GetFileNameWithoutExtension($d.File) }
+	return $name
+}
+
+# The run's steps, a disk each, in Get-Worth's order (the most to win back first): its file, its name, and about how long
+# it takes at the speed measured so far.
+function Plan-Steps($s, $worth) {
+	$rate = Get-Rate $s
+	$s.steps = @($worth | ForEach-Object { [pscustomobject]@{ file = $_.File; name = (Disk-Name $_); seconds = [math]::Round((Estimate-Seconds $_ $rate), 0) } })
+}
+
+# About how long step <i> (from 0) of <steps> takes, seen as the job arms: never past when the run stops compacting, and a
+# minute to put the drive back; none when the steps before it take all that time (it only finishes up then).
+function Step-Seconds($steps, [int]$i) {
+	$before = 0.0
+	for ($j = 0; $j -lt $i; $j++) { $before += [double]$steps[$j].seconds }
+	$left = $ShutdownMinutes * 60 - $before
+	if ($left -le 0) { return $null }
+	return [math]::Min([double]$steps[$i].seconds, $left + 60)
+}
+
+# As a step ends, Windows' next service gets its line, for the screen as Windows asks it: at the speed this run measured
+# too, never past when the run stops compacting; "finishing up" when it won't compact (the run stopped, out of time, or
+# its disk not worth it now).
+function Name-Next($s, [int]$next) {
+	$steps = @($s.steps | Where-Object { $_ })
+	if ($next -ge $steps.Count) { return }
+	$st = $steps[$next]
+	$seconds = $null
+	if ($s.run.outcome -ne 'stopped' -and @($s.run.files | Where-Object { Same $_ $st.file }).Count -and -not (Test-OutOfTime)) {
+		$d = @(Get-Attached | Where-Object { Same $_.File $st.file }) | Select-Object -First 1
+		if ($d) { $seconds = [math]::Min((Estimate-Seconds $d (Get-Rate $s)), ($script:Until - (Get-Date)).TotalSeconds + 60) }
+	}
+	Set-StepName $next (Step-Line $st.name $next $steps.Count $seconds)
 }
 
 # The person's Heiward is gone (uninstalled): nothing is left to show the job's results, so the job goes too.
@@ -520,12 +567,10 @@ function Result($d, [string]$outcome, [string]$why, [long]$after, [datetime]$t0)
 	}
 }
 
-# <est>: about how long it takes, in seconds (Estimate-Seconds), for what the screen says is left.
-function Compact-Disk($plan, $d, [double]$est = $LeastSeconds) {
+function Compact-Disk($plan, $d) {
 	$t0 = Get-Date
 	$volumes = Volumes-Of $d
 	Log "compacting $($d.File): $([math]::Round($d.FileBytes / 1GB, 2)) GB, $([math]::Round($d.SlackBytes / 1GB, 2)) GB more than its volumes use"
-	Say 'getting ready' $est
 
 	# Only a volume nothing has a file open on is worked on: else the disk is left as it is. Dismounted here, it's
 	# mounted afresh at once, and ReFS gives up what it deleted lazily (a big file's space) for the trim.
@@ -542,7 +587,6 @@ function Compact-Disk($plan, $d, [double]$est = $LeastSeconds) {
 		$h.Dispose()
 	}
 
-	Say 'clearing its free space' ($est - ((Get-Date) - $t0).TotalSeconds)
 	Trim-Free $d
 	if (Test-SignedIn) { return Result $d 'stopped' 'Someone signed in before it began.' $d.FileBytes $t0 }
 
@@ -594,19 +638,7 @@ function Compact-Disk($plan, $d, [double]$est = $LeastSeconds) {
 			else {
 				Log "attached $($d.File) read-only"
 				$stop = [Func[bool]] { (Test-SignedIn) -or (Test-OutOfTime) }
-				# How far along, for the screen: what's left goes by how long each percent took so far, once there are a few.
-				$c0 = Get-Date
-				$script:SaidPercent = -1
-				Say 'compacting' ($est - ((Get-Date) - $t0).TotalSeconds)
-				$percent = [Action[int]] {
-					param($p)
-					if ($p -le $script:SaidPercent) { return }
-					$script:SaidPercent = $p
-					$spent = ((Get-Date) - $c0).TotalSeconds
-					$left = if ($p -ge 3) { $spent * (100 - $p) / $p + 15 } else { $est - ((Get-Date) - $t0).TotalSeconds }
-					Say "compacting, $p%" $left
-				}
-				$err = $f.Compact($stop, $percent)
+				$err = $f.Compact($stop, $null)
 				if ([HeiVhd.VirtualDiskFile]::Stopped($err) -and (Test-OutOfTime)) { $outcome = 'stopped'; $why = 'It ran out of time as Windows shut down, so it stopped and put the drive back first.'; Log "compaction of $($d.File) stopped: out of time" }
 				elseif ([HeiVhd.VirtualDiskFile]::Stopped($err)) { $outcome = 'stopped'; $why = 'Someone signed in, so it stopped and put the drive back first.'; Log "compaction of $($d.File) stopped: someone signed in" }
 				elseif ($err -ne 0) { $outcome = 'failed'; $why = "Windows couldn't compact the drive's file."; Log "compacting $($d.File) failed: $([HeiVhd.VirtualDiskFile]::Message($err))" }
@@ -624,7 +656,6 @@ function Compact-Disk($plan, $d, [double]$est = $LeastSeconds) {
 		foreach ($l in $locks) { $l.Dispose() }
 		$f.Dispose()
 		if ($detached) {
-			Say 'putting the drive back' 15
 			$back = Attach-Again $d.File $volumes
 			if (-not $back.ok) {
 				Log "after compacting, $($d.File) is back without $($back.missing -join ', ')"
@@ -723,8 +754,8 @@ function Build([string]$source, [string]$out, [string]$kind) {
 	Move-Item -LiteralPath $new -Destination $out -Force
 }
 
-# The native code built ahead (Load-Native), and the service's program, which is replaced only while it doesn't run
-# (Sync-JobService starts it again while armed).
+# The native code built ahead (Load-Native), and the services' program, which is replaced only while none runs
+# (Sync-JobService starts them again while armed).
 function Build-Helpers {
 	$dll = Native-Dll
 	if (-not (Test-Path -LiteralPath $dll)) { Build (Join-Path $Folder 'VhdNative.cs') $dll 'Library'; Log "built $(Split-Path $dll -Leaf)" }
@@ -743,58 +774,108 @@ function ScExe {
 	return [pscustomobject]@{ code = $LASTEXITCODE; text = $out }
 }
 
-function Get-JobService { return Get-Service -Name $ServiceName -ErrorAction SilentlyContinue }
+# The service of step <i> (from 0): HeiwardDevDrives1, 2, ...
+function Step-Service([int]$i) { return "$ServiceName$($i + 1)" }
 
-# Registers the service as one Windows starts only when asked: Sync-JobService has it start with Windows while armed.
-function Register-JobService {
-	$bin = '"' + $ServiceExe + '"'
-	if (Get-JobService) {
-		$path = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+# Whether <name> is one of the job's services, by its name.
+function Is-JobService([string]$name) { return $name -match "^$ServiceName\d*$" }
+
+# The job's services there are now: its steps', and any left from an earlier plan.
+function Get-JobServices { return @(Get-Service -Name "$ServiceName*" -ErrorAction SilentlyContinue | Where-Object { Is-JobService $_.Name }) }
+
+# Names step <i>'s service <line>, which the screen shows while Windows waits for it.
+function Set-StepName([int]$i, [string]$line) {
+	$n = Step-Service $i
+	try { Set-Service -Name $n -DisplayName $line -ErrorAction Stop; Log "named ${n}: $line" } catch { Log "couldn't name ${n}: $($_.Exception.Message)" }
+}
+
+# Registers step <i>'s service, named <line>, as one Windows starts only when asked (Sync-JobService has it start with
+# Windows while armed): this folder's program, told its step.
+function Register-StepService([int]$i, [string]$line) {
+	$n = Step-Service $i
+	$bin = '"' + $ServiceExe + '" ' + ($i + 1)
+	if (Get-Service -Name $n -ErrorAction SilentlyContinue) {
+		$path = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$n" -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
 		if (Same $path $bin) { return }
-		Remove-JobService
+		Remove-StepService $n
 	}
-	New-Service -Name $ServiceName -BinaryPathName $bin -DisplayName $ServiceDisplayName -StartupType Manual `
-		-Description 'Wins back the space your Dev Drives'' files hold beyond what they use, as Windows shuts down or restarts once everyone has signed out: Windows waits for it. It runs only while that''s due, and goes with Heiward''s Dev Drives job.' | Out-Null
-	Log "registered the service $ServiceName"
+	New-Service -Name $n -BinaryPathName $bin -DisplayName $line -StartupType Manual `
+		-Description 'Wins back the space one of your Dev Drives'' files holds beyond what it uses, as Windows shuts down or restarts once everyone has signed out: Windows waits for it, and its name says what it''s doing. It''s there only while that''s due, and goes with Heiward''s Dev Drives job.' | Out-Null
+	Log "registered the service $n"
 }
 
-# Running exactly while armed: started now and with Windows, so that it hears Windows shutting down; else stopped, and
-# left for Windows to start only when asked. One stopping already is a run as Windows shuts down: left to finish.
-function Sync-JobService([bool]$armed) {
-	$svc = Get-JobService
-	if (-not $svc) { if ($armed) { Log "the service $ServiceName isn't there: no run until it's set up again" }; return }
-	try {
-		# Its name says how a run goes while one works: one cut short (the power went) left it saying so.
-		if ($svc.DisplayName -ne $ServiceDisplayName -and $svc.Status -ne 'StopPending') { Set-Service -Name $ServiceName -DisplayName $ServiceDisplayName }
-		if ($armed) {
-			if ($svc.StartType -ne 'Automatic') { Set-Service -Name $ServiceName -StartupType Automatic }
-			if ($svc.Status -eq 'Stopped') { Start-Service -Name $ServiceName; Log 'started the service, which runs it as Windows shuts down or restarts' }
-		} else {
-			if ($svc.StartType -ne 'Manual') { Set-Service -Name $ServiceName -StartupType Manual }
-			if ($svc.Status -eq 'Running') { ScExe stop $ServiceName | Out-Null; Log 'stopped the service: nothing armed' }
-		}
-	} catch { Log "couldn't $(if ($armed) { 'start' } else { 'stop' }) the service: $($_.Exception.Message)" }
-}
-
-function Stop-JobService {
-	$svc = Get-JobService
+function Stop-StepService([string]$n) {
+	$svc = Get-Service -Name $n -ErrorAction SilentlyContinue
 	if (-not $svc -or $svc.Status -eq 'Stopped') { return }
-	if ($svc.Status -eq 'Running') { ScExe stop $ServiceName | Out-Null }
+	if ($svc.Status -eq 'Running') { ScExe stop $n | Out-Null }
 	$deadline = (Get-Date).AddSeconds(30)
 	while ((Get-Date) -lt $deadline) {
 		$svc.Refresh()
 		if ($svc.Status -eq 'Stopped') { return }
 		Start-Sleep -Milliseconds 300
 	}
-	Log "the service $ServiceName didn't stop"
+	Log "the service $n didn't stop"
 }
 
-function Remove-JobService {
-	if (-not (Get-JobService)) { return }
-	Stop-JobService
-	$r = ScExe delete $ServiceName
-	if ($r.code -eq 0) { Log "removed the service $ServiceName" } else { Log "couldn't remove the service ${ServiceName}: $($r.text)" }
+# Every one of the job's services stopped, so that their program can be replaced (Build-Helpers).
+function Stop-JobService { foreach ($svc in Get-JobServices) { Stop-StepService $svc.Name } }
+
+# Stops the service and removes it. One stopping already is a step of a run as Windows shuts down: never stopped from
+# within, it goes once it ends.
+function Remove-StepService([string]$n) {
+	$svc = Get-Service -Name $n -ErrorAction SilentlyContinue
+	if (-not $svc) { return }
+	if ($svc.Status -eq 'Running') { Stop-StepService $n }
+	$r = ScExe delete $n
+	if ($r.code -eq 0) { Log "removed the service $n" } else { Log "couldn't remove the service ${n}: $($r.text)" }
 }
+
+# Windows' PreshutdownOrder: the services it waits for one after another as it shuts down, before the others.
+function Get-Order { return @((Get-ItemProperty -LiteralPath $OrderKey -Name PreshutdownOrder -ErrorAction SilentlyContinue).PreshutdownOrder | Where-Object { $_ }) }
+
+# The job's services listed at the end of PreshutdownOrder in their steps' order: exactly <names>, none when nothing is
+# armed. Only the job's own names are ever added or taken off; every other stays as it is, in its place. Checked at
+# every arm and repair, in case an update of Windows wrote the list afresh.
+function Sync-Order([string[]]$names) {
+	$order = @(Get-Order)
+	$want = @(@($order | Where-Object { -not (Is-JobService $_) }) + @($names | Where-Object { $_ }))
+	if (($order -join "`n") -ceq ($want -join "`n")) { return }
+	try {
+		if ($want.Count) { Set-ItemProperty -LiteralPath $OrderKey -Name PreshutdownOrder -Value ([string[]]$want) -Type MultiString -ErrorAction Stop }
+		else { Remove-ItemProperty -LiteralPath $OrderKey -Name PreshutdownOrder -ErrorAction Stop }
+		Log "PreshutdownOrder is $(if ($want.Count) { $want -join ', ' } else { 'gone: it held only the job''s services' })"
+	} catch { Log "couldn't change PreshutdownOrder: $($_.Exception.Message)" }
+}
+
+# Exactly while armed: a service for each planned step, named for the screen, started now and with Windows so that it
+# hears Windows shutting down, and listed at the end of PreshutdownOrder in order; else none, and none listed.
+function Sync-JobService([bool]$armed) {
+	$steps = @()
+	if ($armed) {
+		$steps = @((Load-State).steps | Where-Object { $_ })
+		if (-not $steps.Count) { Log 'nothing planned for the run: no service until the job arms again' }
+	}
+	$names = @()
+	for ($i = 0; $i -lt $steps.Count; $i++) {
+		$n = Step-Service $i
+		$line = Step-Line $steps[$i].name $i $steps.Count (Step-Seconds $steps $i)
+		try {
+			Register-StepService $i $line
+			$svc = Get-Service -Name $n -ErrorAction Stop
+			if ($svc.Status -ne 'StopPending' -and $svc.DisplayName -cne $line) { Set-StepName $i $line }
+			if ($svc.StartType -ne 'Automatic') { Set-Service -Name $n -StartupType Automatic }
+			if ($svc.Status -eq 'Stopped') { Start-Service -Name $n; Log "started $n, which runs step $($i + 1) as Windows shuts down or restarts" }
+			$names += $n
+		} catch { Log "couldn't set up the service ${n}: $($_.Exception.Message)" }
+	}
+	Sync-Order $names
+	foreach ($svc in Get-JobServices) {
+		if (-not ($names -contains $svc.Name)) { try { Remove-StepService $svc.Name } catch { Log "couldn't remove the service $($svc.Name): $($_.Exception.Message)" } }
+	}
+}
+
+# Every service of the job's gone, and its names off PreshutdownOrder.
+function Remove-JobService { Sync-JobService $false }
 
 # ---------------------------------------------------------------- arming
 
@@ -807,6 +888,8 @@ function Arm-Restart($plan, $s, $worth) {
 	$s.armedFiles = @($worth | ForEach-Object { $_.File })
 	$s.tries = 0
 	$s.ranAtShutdownUtc = $null
+	$s.run = $null
+	Plan-Steps $s $worth
 	Save-State $s
 	Log "armed for the next shutdown or restart: $([math]::Round($s.armedBytes / 1GB, 2)) GB could come back from $($s.armedFiles -join ', ')"
 	Pause-FastStartup $s
@@ -816,7 +899,7 @@ function Arm-Restart($plan, $s, $worth) {
 
 function Disarm($plan, $s) {
 	Remove-Task $plan.tasks.restart
-	$s.armedUtc = $null; $s.armedBytes = $null; $s.armedFiles = $null; $s.tries = 0; $s.ranAtShutdownUtc = $null
+	$s.armedUtc = $null; $s.armedBytes = $null; $s.armedFiles = $null; $s.tries = 0; $s.ranAtShutdownUtc = $null; $s.steps = $null; $s.run = $null
 	Save-State $s
 	Resume-FastStartup $s
 	Hide-Details $s
@@ -858,10 +941,11 @@ function Do-Arm($plan) {
 		else { Log 'not enough could come back: nothing to arm'; Sync-FastStartup $s $false; Sync-Details $s $false; Sync-JobService $false }
 		return
 	}
-	# Armed already (by an older job, too): Fast Startup paused, detailed status messages on, and the service running. Not
-	# armed (the task gone, a run that never came): put back.
+	# Armed already (by an older job, too): Fast Startup paused, detailed status messages on, and the steps planned afresh
+	# (the disks change) with a service each, named and listed. Not armed (the task gone, a run that never came): put back.
 	Sync-FastStartup $s $armed
 	Sync-Details $s $armed
+	if ($armed) { Plan-Steps $s $worth; Save-State $s }
 	Sync-JobService $armed
 	if ($armed) { Log 'armed already'; return }
 	if ($s.lastRunUtc -and ((Now) - [datetime]::Parse($s.lastRunUtc).ToUniversalTime()).TotalDays -lt [double]$plan.everyDays) {
@@ -871,56 +955,77 @@ function Do-Arm($plan) {
 	Arm-Restart $plan $s $worth
 }
 
-# A run as Windows shuts down or restarts (the service; Windows waits for it, everyone signed out).
-function Do-Run($plan) {
-	$s = Load-State
-	$t0 = Get-Date
-	$run = [pscustomobject]@{ startedUtc = (Iso (Now)); endedUtc = $null; seconds = 0; at = 'shutdown'; outcome = 'done'; why = ''; wonBytes = 0L; disks = @() }
+# Whether <iso> (a time the job wrote) is under an hour ago: a run as Windows shuts down is over well within that.
+function Fresh($iso) {
+	if (-not $iso) { return $false }
+	try { return ((Now) - [datetime]::Parse([string]$iso).ToUniversalTime()).TotalMinutes -lt 60 } catch { return $false }
+}
 
+# Step <step> of a run as Windows shuts down or restarts (its disk's service; Windows waits for it, everyone signed out,
+# and asks the steps one after another). The first step to run starts the run, each compacts its own disk, and the last
+# finishes it. Kept in state.json between them ($s.run).
+function Do-Run($plan, [int]$step) {
+	$s = Load-State
+	$steps = @($s.steps | Where-Object { $_ })
+	$last = $step -ge $steps.Count
 	# Started only while armed: armed no longer (not enough to win back since, say), nothing to do.
-	if (-not (Task-Exists $plan.tasks.restart)) { Log 'Windows is shutting down, and nothing is armed'; Sync-JobService $false; return }
+	if (-not (Task-Exists $plan.tasks.restart)) { Log "Windows is shutting down (step $step), and nothing is armed"; if ($last) { Sync-JobService $false }; return }
+	if ($step -lt 1 -or $step -gt $steps.Count) { Log "Windows is shutting down: there's no step $step in the plan"; return }
+	$script:ShuttingDown = $true
+	if ($s.run -and -not (Fresh $s.run.startedUtc)) { Log "a run that started as Windows shut down at $($s.run.startedUtc) never finished: this is a new one"; $s.run = $null }
+	if (-not $s.run) { Start-Run $plan $s }
+	$script:Until = [datetime]::Parse([string]$s.run.untilUtc).ToLocalTime()
+
+	$st = $steps[$step - 1]
+	if ($s.run.outcome -ne 'done') { Log "step ${step}: the run won't compact $($st.name) ($($s.run.outcome))" }
+	elseif (-not @($s.run.files | Where-Object { Same $_ $st.file }).Count) { Log "step ${step}: $($st.name) isn't worth compacting now" }
+	elseif (Test-OutOfTime) {
+		Log "step ${step}: out of time before $($st.name)"
+		$s.run.outcome = 'stopped'; $s.run.why = 'It ran out of time as Windows shut down, so it left the next drive for next time.'
+		Save-State $s
+	}
+	else {
+		$d = @(Get-Attached | Where-Object { Same $_.File $st.file }) | Select-Object -First 1
+		if (-not $d) { Log "step ${step}: $($st.file) isn't attached" }
+		else {
+			Log "step ${step}: $($st.name)"
+			$r = Compact-Disk $plan $d
+			$s.run.disks = @(@($s.run.disks) + @($r) | Where-Object { $_ })
+			if ($r.outcome -eq 'stopped') { $s.run.outcome = 'stopped'; $s.run.why = $r.why }
+			Save-State $s
+		}
+	}
+	if ($last) { Finish-Shutdown $plan $s }
+	else { Name-Next $s $step }
+}
+
+# The first step to run as Windows shuts down starts the run: puts back what a run cut short left, and notes which disks
+# are worth compacting now and when it stops compacting. When that's all (nothing worth it; or the last run was cut short,
+# and putting it back is this run), the steps after it only finish up, and the last disarms.
+function Start-Run($plan, $s) {
 	$names = @([HeiVhd.Native]::SignedIn() | ForEach-Object { "$($_.User) (session $($_.Id))" })
 	Log "Windows is shutting down: the run starts$(if ($names.Count) { ', with ' + ($names -join ', ') + ' still listed' })"
-	$script:ShuttingDown = $true
-	$script:Until = (Get-Date).AddMinutes($ShutdownMinutes)
-
+	$s.run = [pscustomobject]@{ startedUtc = (Iso (Now)); untilUtc = (Iso ((Now).AddMinutes($ShutdownMinutes))); outcome = 'done'; why = ''; disks = @(); files = @(); disarm = $false }
 	# The PC restarted or shut down while a run worked, and nothing put it back since: put everything back, and that's this run.
 	if (Test-Path -LiteralPath $RunningFile) {
 		Log 'the last run didn''t finish: putting everything back'
 		Repair $plan | Out-Null
-		$run.outcome = 'stopped'; $run.why = 'The PC restarted or shut down while it worked last time. The drives were put back as they were.'
-		Finish-Run $plan $s $run $t0 $true
-		return
+		$s.run.outcome = 'stopped'; $s.run.why = 'The PC restarted or shut down while it worked last time. The drives were put back as they were.'; $s.run.disarm = $true
 	}
+	else {
+		Backup-AutoAttach $plan | Out-Null
+		Repair $plan | Out-Null
+		$s.run.files = @(Get-Worth $plan (Get-Attached) | ForEach-Object { $_.File })
+		if (-not $s.run.files.Count) { $s.run.outcome = 'skipped'; $s.run.why = 'Not enough could come back any more.'; $s.run.disarm = $true }
+	}
+	Save-State $s
+}
 
-	Backup-AutoAttach $plan | Out-Null
-	Repair $plan | Out-Null
-	$worth = @(Get-Worth $plan (Get-Attached))
-	if (-not $worth.Count) {
-		$run.outcome = 'skipped'; $run.why = 'Not enough could come back any more.'
-		Finish-Run $plan $s $run $t0 $true
-		return
-	}
-
-	# About how long each disk takes, for what the screen says is left.
-	$rate = Get-Rate $s
-	$est = @($worth | ForEach-Object { Estimate-Seconds $_ $rate })
-	for ($i = 0; $i -lt $worth.Count; $i++) {
-		$d = $worth[$i]
-		if (Test-SignedIn) { $run.outcome = 'stopped'; $run.why = 'Someone signed in, so it stopped before the next drive.'; break }
-		if (Test-OutOfTime) { $run.outcome = 'stopped'; $run.why = 'It ran out of time as Windows shut down, so it left the next drive for next time.'; break }
-		$desc = Describe-Disk $d
-		$name = (@(@($desc.letters | ForEach-Object { $_.TrimEnd('\') }) -join ', ') + @($desc.label) | Where-Object { $_ }) -join ' '
-		if (-not $name) { $name = [IO.Path]::GetFileNameWithoutExtension($d.File) }
-		$script:Saying = "${name}$(if ($worth.Count -gt 1) { " ($($i + 1) of $($worth.Count))" }): "
-		$script:Ahead = 0.0
-		for ($j = $i + 1; $j -lt $worth.Count; $j++) { $script:Ahead += $est[$j] }
-		$r = Compact-Disk $plan $d $est[$i]
-		$run.disks = @($run.disks) + @($r)
-		if ($r.outcome -eq 'stopped') { $run.outcome = 'stopped'; $run.why = $r.why; break }
-	}
-	$script:Saying = ''; $script:Ahead = 0.0
-	Say 'Finishing' 0
+# The last step finishes the run (or the next start of Windows does, when the last step didn't come): every entry of a
+# disk it worked on put back, its result noted, and disarmed, unless it tries again at the next restart or shutdown.
+function Finish-Shutdown($plan, $s) {
+	$r = $s.run
+	$run = [pscustomobject]@{ startedUtc = $r.startedUtc; endedUtc = $null; seconds = 0; at = 'shutdown'; outcome = [string]$r.outcome; why = [string]$r.why; wonBytes = 0L; disks = @($r.disks | Where-Object { $_ }) }
 	# Every entry of a disk this run worked on is there again, or put back now.
 	$restored = @(Restore-AutoAttach $plan @($run.disks | ForEach-Object { $_.file }))
 	if ($restored.Count) { Log "AutoAttachVirtualDisks put back after the run for $($restored -join ', ')" }
@@ -929,15 +1034,17 @@ function Do-Run($plan) {
 	$failed = @($run.disks | Where-Object { $_.outcome -eq 'failed' })
 	$skipped = @($run.disks | Where-Object { $_.outcome -eq 'skipped' })
 	if ($run.outcome -eq 'done' -and $failed.Count) { $run.outcome = 'failed'; $run.why = $failed[0].why }
+	elseif ($run.outcome -eq 'done' -and -not $run.disks.Count) { $run.outcome = 'skipped'; $run.why = 'None of the drives it was getting ready for needed it any more.' }
 	elseif ($run.outcome -eq 'done' -and $skipped.Count -eq $run.disks.Count) { $run.outcome = 'skipped'; $run.why = $skipped[0].why }
-	# Stopped (a sign-in, or out of time) before anything was won: it tries again at the next restart or shutdown (up to
-	# maxTries), armed (Fast Startup paused, the service running) until then.
-	$again = $run.outcome -eq 'stopped' -and $run.wonBytes -eq 0
+	# Stopped (out of time) before anything was won: it tries again at the next restart or shutdown (up to maxTries), armed
+	# (Fast Startup paused, the services there) until then.
+	$again = -not $r.disarm -and $run.outcome -eq 'stopped' -and $run.wonBytes -eq 0
 	if ($again) { $s.tries = [int]$s.tries + 1 }
 	$disarm = -not $again -or $s.tries -ge [int]$plan.maxTries
+	$s.run = $null
 	# Armed still: the task as Windows starts next finds this, and doesn't count a run that didn't come.
 	if (-not $disarm) { $s.ranAtShutdownUtc = Iso (Now) }
-	Finish-Run $plan $s $run $t0 $disarm
+	Finish-Run $plan $s $run $disarm
 }
 
 # As Windows starts (the task, while armed, before anyone signs in): puts back what a run cut short left undone (the
@@ -946,13 +1053,22 @@ function Do-Run($plan) {
 # shutdown or restart, up to maxTries times.
 function Do-Boot($plan) {
 	$s = Load-State
-	$t0 = Get-Date
 	$run = [pscustomobject]@{ startedUtc = (Iso (Now)); endedUtc = $null; seconds = 0; at = 'start'; outcome = 'stopped'; why = ''; wonBytes = 0L; disks = @() }
 	if (Test-Path -LiteralPath $RunningFile) {
 		Log 'the last run didn''t finish: putting everything back'
 		Repair $plan | Out-Null
-		$run.why = 'The PC restarted or shut down while it worked last time. The drives were put back as they were.'
-		Finish-Run $plan $s $run $t0 $true
+		$why = 'The PC restarted or shut down while it worked last time. The drives were put back as they were.'
+		# The drives that run finished before it was cut short are noted with it.
+		if ($s.run) { $s.run.outcome = 'stopped'; $s.run.why = $why; $s.run.disarm = $true; Finish-Shutdown $plan $s; return }
+		$run.why = $why
+		Finish-Run $plan $s $run $true
+		return
+	}
+	# A run as Windows shut down whose last step didn't come (Windows went on without it): finished now.
+	if ($s.run) {
+		Log 'Windows started before the run as it shut down was finished: finishing it'
+		Finish-Shutdown $plan $s
+		if ($s.ranAtShutdownUtc) { $s.ranAtShutdownUtc = $null; Save-State $s }
 		return
 	}
 	if ($s.ranAtShutdownUtc) {
@@ -966,12 +1082,13 @@ function Do-Boot($plan) {
 	$run.outcome = 'waited'; $run.why = 'Windows started without having run it as it shut down, so it waits for the next restart or shutdown.'
 	$give = $s.tries -ge [int]$plan.maxTries
 	if ($give) { $run.why = "It didn't run as Windows shut down the last $($s.tries) times, so it stopped trying for now." }
-	Finish-Run $plan $s $run $t0 $give
+	Finish-Run $plan $s $run $give
 }
 
-function Finish-Run($plan, $s, $run, [datetime]$t0, [bool]$disarm) {
+# Notes the run (how long it took, from when it started), and disarms if <disarm>.
+function Finish-Run($plan, $s, $run, [bool]$disarm) {
 	$run.endedUtc = Iso (Now)
-	$run.seconds = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+	try { $run.seconds = [math]::Round(((Now) - [datetime]::Parse([string]$run.startedUtc).ToUniversalTime()).TotalSeconds, 1) } catch { $run.seconds = 0 }
 	if ($run.outcome -ne 'waited') { $s.lastRunUtc = $run.endedUtc }
 	Add-Run $s $run
 	Log "run $($run.outcome): $([math]::Round($run.wonBytes / 1GB, 2)) GB won back in $($run.seconds) s$(if ($run.why) { ' (' + $run.why + ')' })"
@@ -995,7 +1112,6 @@ try {
 		'SetUp' {
 			Backup-AutoAttach $plan | Out-Null
 			Build-Helpers
-			Register-JobService
 			# Once a day by itself too, so the job goes on (and goes, once Heiward is uninstalled) without Heiward's page.
 			$daily = '<CalendarTrigger><StartBoundary>2026-01-01T13:00:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>'
 			Register-Task $plan.tasks.ready (Task-Xml 'Heiward: gets your Dev Drives ready to win back space at the next restart or shutdown, when enough can come back. Your Heiward may start it; it changes nothing else.' $daily 'Arm' (Sddl $plan 'FRFX') 'PT30M' $true)
@@ -1003,7 +1119,7 @@ try {
 			Do-Arm $plan
 		}
 		'Arm' { Backup-AutoAttach $plan | Out-Null; Do-Arm $plan }
-		'Shutdown' { Do-Run $plan }
+		'Shutdown' { Do-Run $plan $Step }
 		'Boot' { Do-Boot $plan }
 		'Repair' { Repair $plan | Out-Null; Sync-FastStartup (Load-State) (Task-Exists $plan.tasks.restart); Sync-Details (Load-State) (Task-Exists $plan.tasks.restart); Sync-JobService (Task-Exists $plan.tasks.restart) }
 		'Remove' { Remove-All $plan }

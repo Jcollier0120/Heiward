@@ -145,7 +145,7 @@ namespace HEI.Agent {
 		public const long MinDiskBytes = 1L << 30;
 		public const int EveryDays = 3, MaxTries = 3;
 		public const string ReadyTask = @"\Heiward\Dev Drives\Get ready", RestartTask = @"\Heiward\Dev Drives\At the next restart";
-		/// <summary>The job's service (compact.ps1's $ServiceName), which Windows waits for as it shuts down.</summary>
+		/// <summary>The job's services, this and a step's number (compact.ps1's $ServiceName), which Windows waits for one after another as it shuts down.</summary>
 		public const string ServiceName = "HeiwardDevDrives";
 		/// <summary>A run as Windows shuts down stops compacting after this long, the drive put back first (compact.ps1's $ShutdownMinutes).</summary>
 		public const int ShutdownMinutes = 10;
@@ -612,10 +612,13 @@ namespace HEI.Agent {
 		public static int TurnOff(Action<string> say) {
 			if (!Elevated()) { say("Turning it off needs administrator rights: Heiward's page asks Windows for them."); return 2; }
 			if (!File.Exists(Path.Combine(Folder, "compact.ps1"))) {
-				// No script to do it: the tasks and the service alone, if any were left.
+				// No script to do it: the tasks and the services alone, if any were left, and their names off Windows' list.
 				foreach (string task in new[] { RestartTask, ReadyTask }) Tool("schtasks.exe", "/Delete", "/TN", task, "/F");
-				Tool("sc.exe", "stop", ServiceName);
-				Tool("sc.exe", "delete", ServiceName);
+				foreach (string service in JobServices()) {
+					Tool("sc.exe", "stop", service);
+					Tool("sc.exe", "delete", service);
+				}
+				Unlist();
 				say("It was off.");
 				return 0;
 			}
@@ -644,6 +647,35 @@ namespace HEI.Agent {
 				p.WaitForExit(30_000);
 			}
 			catch (Exception e) when (e is Win32Exception or InvalidOperationException) { }
+		}
+
+		/// <summary>Whether <paramref name="name"/> is one of the job's services (compact.ps1's Is-JobService).</summary>
+		internal static bool IsJobService(string name) => Regex.IsMatch(name, "^" + ServiceName + @"\d*$", RegexOptions.IgnoreCase);
+
+		/// <summary>The job's services on this PC, by name.</summary>
+		static string[] JobServices() {
+			try {
+				using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services");
+				return key == null ? [] : [.. key.GetSubKeyNames().Where(IsJobService)];
+			}
+			catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { return []; }
+		}
+
+		/// <summary>The job's names taken off Windows' PreshutdownOrder (compact.ps1's Sync-Order with none), every other left as it is.</summary>
+		internal static string[]? Unlisted(string[]? order) {
+			if (order == null) return null;
+			string[] kept = [.. order.Where(n => !IsJobService(n))];
+			return kept.Length == order.Length ? null : kept;
+		}
+
+		static void Unlist() {
+			try {
+				using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control", writable: true);
+				if (key == null || Unlisted(key.GetValue("PreshutdownOrder") as string[]) is not string[] kept) return;
+				if (kept.Length > 0) key.SetValue("PreshutdownOrder", kept, Microsoft.Win32.RegistryValueKind.MultiString);
+				else key.DeleteValue("PreshutdownOrder", throwOnMissingValue: false);
+			}
+			catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }
 		}
 
 		/// <summary>One of the job's files, as hei.exe carries it (HEI.Agent.csproj embeds DevDrives\VhdNative.cs, service.cs and compact.ps1).</summary>

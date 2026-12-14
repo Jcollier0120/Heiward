@@ -494,7 +494,7 @@ devDrivesCmd.SetAction(async (r, ct) => {
 	Console.WriteLine(look.Plan == null
 		? worth > 0 ? $"The job is off: turned on, it would win back up to {Format.Bytes(worth)} at the next restart or shutdown, which would take about {DevDrives.Minutes(look.ExtraMinutes)} longer (hei devdrives --on)." : "The job is off, and there's not enough to win back to be worth it."
 		: look.Armed ? $"The job is on, and wins back up to {Format.Bytes(look.State?.ArmedBytes ?? worth)} at the next restart{(look.AtShutdown ? " or shutdown" : "")}" +
-			(look.AfterSignOut ? $", once you've signed out: it takes about {DevDrives.Minutes(look.ExtraMinutes)} longer, and the screen says how it's going." : ". Until you update it, it runs as Windows starts, and signing in stops it.") +
+			(look.AfterSignOut ? $", once you've signed out: it takes about {DevDrives.Minutes(look.ExtraMinutes)} longer, and the screen says which Dev Drive it's on and about how long that takes." : ". Until you update it, it runs as Windows starts, and signing in stops it.") +
 			(look.FastStartupPaused ? " Fast Startup is paused until then." : "")
 		: look.WaitsUntilUtc is { } until ? $"The job is on; it ran lately, and waits until {until.ToLocalTime():g}."
 		: worth > 0 ? $"The job is on: it arms the next restart{(look.AtShutdown ? " or shutdown" : "")} within the hour ({Format.Bytes(worth)} could come back)."
