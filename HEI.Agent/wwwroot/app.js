@@ -20,6 +20,7 @@ const exemptOpen = new Set(); // lower-case folder paths whose exempt subfolders
 const folderSizes = new Map(); // lower-case folder path -> its size on disk, from /api/sizes (see askSizes)
 const FOLD_EXEMPT = 5;        // more exempt subfolders than this fold into one row
 const showKeptHere = new Set(); // lower-case folder paths showing the sets that only keep their original there
+let devDrivesAsked = false;   // the Dev Drives card was asked for from another page: the home page shows it once drawn (openDevDrives)
 
 const KIND = {
   identical: ['identical', 'Identical copies'],
@@ -959,12 +960,12 @@ function tabLabel(name, text, n) {
   if (n) b.append(el('span', 'tab-count', String(n)));
 }
 
-/** A tile: the answer to one of the page's questions, at the top, opening the tab with the rest. */
+/** A tile: the answer to one of the page's questions, at the top, opening the tab with the rest (or doing what open does). */
 function tile(tab, label, value, note, tone) {
   const t = el('button', 'tile' + (tone ? ' tile-' + tone : ''));
   t.append(el('span', 'tile-label', label), el('span', 'tile-value', value));
   if (note) t.append(el('span', 'tile-note', note));
-  t.addEventListener('click', () => pickTab(tab));
+  t.addEventListener('click', typeof tab === 'function' ? tab : () => pickTab(tab));
   return t;
 }
 
@@ -982,6 +983,13 @@ function renderHome(s) {
   const last = s.done.find((d) => d.recycledBytes > 0);
   const tiles = [];
   if (g && g.drives) tiles.push(tile('drives', 'Free space', bytes(g.freeBytes), 'of ' + bytes(g.totalBytes) + ' on ' + count(g.drives, 'drive', 'drives'), g.low.length ? 'caution' : ''));
+  const dd = devDrivesTile(s.devDrives);
+  if (dd) {
+    const t = tile(openDevDrives, 'Dev Drives', dd.value, dd.note, dd.tone);
+    if (dd.act) t.append(el('span', 'tile-act', dd.act));
+    t.title = 'The Dev Drives card, on the Drives tab';
+    tiles.push(t);
+  }
   tiles.push(tile('copies', 'Copies to review', scanned ? count(copies, 'set', 'sets') : '–',
     !scanned ? 'After the first scan' : copies ? bytes(s.totals.reclaimableBytes) + ' to free' + (autoCopies ? ' · ' + autoCopies + (autoCopies === 1 ? ' goes' : ' go') + ' automatically' : '') : 'None: nothing to free', scanned && !copies ? 'success' : ''));
   if (devShown) tiles.push(tile('dev', 'Developer files', s.dev.scannedAtUtc ? bytes(s.dev.totalBytes) : '–',
@@ -999,6 +1007,7 @@ function renderHome(s) {
 
   renderGlance(g);
   renderDevDrives(s.devDrives);
+  if (devDrivesAsked) { devDrivesAsked = false; revealDevDrives(); }
   renderTypes(g);
   const drives = $('drives');
   drives.replaceChildren(...s.drives.map(driveCard));
@@ -1342,8 +1351,8 @@ const shortDate = (iso) => new Date(iso).toLocaleString([], { day: 'numeric', mo
 
 /**
  * Under At a glance: each Dev Drive's file (an expandable virtual disk), how much more it holds on its drive than the
- * Dev Drive uses, and the job that wins that back at a restart: its card while it's off, its next and last run once
- * it's on. Nothing on a PC without such disks.
+ * Dev Drive uses, and the job that wins that back at a restart or shutdown: its card while it's off, its next and last
+ * run once it's on (and an update for an older job, which a restart alone starts). Nothing on a PC without such disks.
  */
 function renderDevDrives(d) {
   const box = $('devdrives');
@@ -1365,28 +1374,30 @@ function renderDevDrives(d) {
   parts.push(list);
 
   const told = d.manor ? 'If something goes wrong, the staff tell you on Manor\'s page.' : 'Heiward tells you how it went.';
-  const turn = (on, label, cls) => {
+  const turn = (body, label, cls) => {
     const b = el('button', cls, label);
     b.disabled = !!d.pending;
     b.addEventListener('click', async () => {
       b.disabled = true;
-      try { await post('/api/devdrives', { on }); showError(''); } catch (e) { showError(e.message); b.disabled = false; return; }
+      try { await post('/api/devdrives', body); showError(''); } catch (e) { showError(e.message); b.disabled = false; return; }
       refresh(true);
     });
     return b;
   };
+  const when = devDrivesWhen(d);
 
   if (d.pending) {
-    parts.push(el('p', 'small', 'Turning it ' + d.pending + ': Windows asks for your permission first.'));
+    parts.push(el('p', 'small', (d.pending === 'update' ? 'Updating it' : 'Turning it ' + d.pending) + ': Windows asks for your permission first.'));
   } else if (!d.on) {
     if (d.worthBytes > 0) {
       const card = el('div', 'devdrives-card');
-      card.append(el('div', 'devdrives-offer', 'Win back up to ' + bytes(d.worthBytes) + ' from your Dev Drives at the next restart'));
-      card.append(el('p', 'small', 'Windows never gives this space back by itself. Once you turn this on, Heiward does it at a restart, before you sign in: ' +
+      card.append(el('div', 'devdrives-offer', 'Win back up to ' + bytes(d.worthBytes) + ' from your Dev Drives at ' + when));
+      card.append(el('p', 'small', 'Windows never gives this space back by itself. Once you turn this on, Heiward does it at ' + when + ', before you sign in: ' +
         'each Dev Drive is compacted and put back where it was, in a minute or two, and again whenever ' + bytes(d.thresholds.worthBytes) +
-        ' or more could come back (at most every ' + d.thresholds.everyDays + ' days). Use Restart, not Shut down. ' + told));
+        ' or more could come back (at most every ' + d.thresholds.everyDays + ' days). ' +
+        (!d.atShutdown ? 'Use Restart, not Shut down. ' : d.fastStartup === 'on' ? 'Until then Heiward pauses Windows\' Fast Startup, so that one start is a little slower; it\'s back on after. ' : '') + told));
       const row = el('div', 'devdrives-actions');
-      row.append(turn(true, 'Turn on', 'btn'), el('span', 'muted small', 'Windows asks once for permission.'));
+      row.append(turn({ on: true }, 'Turn on', 'btn'), el('span', 'muted small', 'Windows asks once for permission.'));
       card.append(row);
       parts.push(card);
     } else {
@@ -1395,9 +1406,10 @@ function renderDevDrives(d) {
   } else {
     const st = el('ul', 'glance-list');
     if (d.running) st.append(el('li', null, 'Working on your Dev Drives now, or putting one back.'));
-    else if (d.armed) st.append(el('li', null, 'Next: at the next restart, up to ' + bytes(d.armedBytes || d.worthBytes) + '. Use Restart, not Shut down.'));
+    else if (d.armed) st.append(el('li', null, 'Next: at ' + when + ', up to ' + bytes(d.armedBytes || d.worthBytes) + '. ' + (!d.atShutdown ? 'Use Restart, not Shut down.'
+      : d.fastStartup === 'paused' ? 'Heiward has paused Windows\' Fast Startup until then, so that start is a little slower.' : '')));
     else if (d.waitsUntilUtc) st.append(el('li', 'muted', 'Next: from ' + shortDate(d.waitsUntilUtc) + ', when enough can come back.'));
-    else if (d.worthBytes > 0) st.append(el('li', null, 'Next: at a restart soon. Heiward gets it ready within the hour (up to ' + bytes(d.worthBytes) + ').'));
+    else if (d.worthBytes > 0) st.append(el('li', null, 'Next: at a restart' + (d.atShutdown ? ' or shutdown' : '') + ' soon. Heiward gets it ready within the hour (up to ' + bytes(d.worthBytes) + ').'));
     else st.append(el('li', 'muted', 'Next: once ' + bytes(d.thresholds.worthBytes) + ' or more could come back. Heiward looks every day.'));
     const r = d.lastRun;
     if (r && r.endedUtc) {
@@ -1408,13 +1420,74 @@ function renderDevDrives(d) {
       for (const x of r.disks.filter((x) => x.outcome !== 'done')) st.append(el('li', 'muted small', x.name + ': ' + x.why));
     }
     if (d.wonBytes > (r ? r.wonBytes : 0)) st.append(el('li', 'muted', bytes(d.wonBytes) + ' won back so far.'));
+    // An older job, set up by an older Heiward: only an administrator can put this one's in its place.
+    if (d.update && !d.running) {
+      const li = el('li', null, 'A newer job comes with this Heiward: a shutdown starts it too, not only a restart. ');
+      li.append(turn({ on: true, update: true }, 'Update it', 'link'), el('span', 'muted', ' Windows asks once for permission.'));
+      st.append(li);
+    }
     parts.push(st);
     const row = el('div', 'devdrives-actions');
-    row.append(el('span', 'muted small', told), turn(false, 'Turn off', 'link'));
+    row.append(el('span', 'muted small', told), turn({ on: false }, 'Turn off', 'link'));
     parts.push(row);
   }
   if (d.error) parts.push(el('p', 'warn-line small', d.error));
   box.replaceChildren(...parts);
+}
+
+/** When the job runs: at the next restart or shutdown; at the next restart only, for an older job that pauses no Fast Startup. */
+function devDrivesWhen(d) {
+  return d && d.atShutdown === false ? 'the next restart' : 'the next restart or shutdown';
+}
+
+/** What the Dev Drives card offers to win back: while the job is off and enough could come back, else 0 (and on a PC without Dev Drives). */
+function devDrivesOffer(d) {
+  return d && !d.on && !d.pending && d.worthBytes > 0 ? d.worthBytes : 0;
+}
+
+/**
+ * The Dev Drives job's tile at the top of the home page, opening its card (the owner, 2026-12-14: the offer at the foot
+ * of the Drives tab went unfound): what could come back while it's off, "Turning it on" while Windows asks, and a quiet
+ * word while it waits for the next restart or shutdown. Nothing otherwise, nor on a PC without Dev Drives.
+ */
+function devDrivesTile(d) {
+  const offer = devDrivesOffer(d);
+  if (offer) return { value: bytes(offer), note: 'could come back at a restart or shutdown', act: 'Turn it on', tone: 'offer' };
+  if (!d) return null;
+  if (d.pending === 'on' && d.worthBytes > 0) return { value: bytes(d.worthBytes), note: 'Turning it on: Windows asks for your permission first.', tone: 'offer' };
+  if (d.on && d.pending !== 'off' && d.armed && !d.running) return { value: 'Up to ' + bytes(d.armedBytes || d.worthBytes), note: 'comes back at ' + devDrivesWhen(d) + '.' + (d.atShutdown === false ? ' Use Restart, not Shut down.' : '') };
+  return null;
+}
+
+/** The Dev Drives card on the Drives tab, from its tile, Settings or the Developer area: in view, its Turn on in focus. */
+function openDevDrives() {
+  if (route.view === 'home') { revealDevDrives(); return; }
+  devDrivesAsked = true; // renderHome shows it, once the home page is drawn
+  go(null);
+}
+
+function revealDevDrives() {
+  const box = $('devdrives');
+  if (box.classList.contains('hidden')) return;
+  pickTab('drives');
+  box.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  (box.querySelector('.devdrives-card') || box).classList.add('is-asked');
+  const on = box.querySelector('.devdrives-card .btn');
+  if (on && !on.disabled) on.focus({ preventScroll: true });
+}
+
+/**
+ * Where the Dev Drives job's switch is, for Settings and the Developer area, where it was looked for: one line while
+ * the card offers something to win back, else null.
+ */
+function devDrivesPointer(d) {
+  const offer = devDrivesOffer(d);
+  if (!offer) return null;
+  const line = el('div', 'devdrives-pointer');
+  const show = el('button', 'link', 'Show me');
+  show.addEventListener('click', openDevDrives);
+  line.append(el('span', null, 'Dev Drives: ' + bytes(offer) + ' could come back at a restart or shutdown, once you turn it on. Its switch is on the Drives tab.'), show);
+  return line;
 }
 
 /** The Duplicates tab's first part: the photos and videos the last scan found, by file type, each type's share. */
@@ -1451,6 +1524,9 @@ function renderTypes(g) {
 // Every switch in one place: how hard scans work, automatic cleanup, the history, developer mode. The
 // rest of settings.json (folders, file types, the AI device) is listed with where to change it.
 function renderSettings(s) {
+  // The Dev Drives job's switch is on its card, on the Drives tab: while it offers something, this says where.
+  const dd = devDrivesPointer(s.devDrives);
+  $('settings-devdrives').replaceChildren(...(dd ? [dd] : []));
   renderScanCard(s);
   renderRemoteCard(s);
   renderAutoCard(s);
@@ -3279,6 +3355,9 @@ function devOverview(dev) {
   // Why a host's pull requests couldn't be read (a sign-in, mostly), once each.
   const problems = [...new Set(Object.values((devPulls && devPulls.repos) || {}).map((r) => r.error).filter(Boolean))];
   for (const p of problems.slice(0, 3)) out.push(el('div', 'dev-banner warn', 'Pull requests: ' + p));
+  // Where the Dev Drives job's switch is, while its card offers something.
+  const dd = devDrivesPointer(state.devDrives);
+  if (dd) out.push(dd);
   if (groups.length) {
     const head = el('div', 'list-head');
     head.append(el('h2', null, 'Repositories'));

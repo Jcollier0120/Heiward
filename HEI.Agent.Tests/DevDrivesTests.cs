@@ -78,6 +78,8 @@ public sealed class DevDrivesTests {
 		string w = Assert.Single(DevDrives.Warnings(look));
 		Assert.StartsWith(DevDrives.WarningPrefix, w);
 		Assert.Contains("23 GB could come back from E: Dev Data", w);
+		// Where to turn it on: the tile at the top of the home page.
+		Assert.EndsWith("Turn it on at the top of Heiward's page to win it back at the next restart or shutdown.", w);
 		// Not enough: nothing to say.
 		Assert.Empty(DevDrives.Warnings(Look([Disk(@"C:\Dev Data.vhdx", @"E:\", 74, 70)])));
 		// A drive that can grow more than its host drive has free is information, never a warning.

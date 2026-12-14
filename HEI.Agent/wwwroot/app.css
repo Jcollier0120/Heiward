@@ -446,6 +446,10 @@ body > .titlebar { box-sizing: border-box; width: 100%; max-width: 1704px; margi
 .tile-label { font-size: 12px; font-weight: 600; color: var(--muted); }
 .tile-value { font-size: 20px; font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
 .tile-note { font-size: 12px; color: var(--muted); }
+/* An offer (the Dev Drives job, off): the accent's edge, and what the tile leads to doing. */
+.tile-offer { border-top-color: var(--accent); }
+.tile-act { margin-top: 2px; font-size: 12px; font-weight: 600; color: var(--accent-text); }
+.tile:hover .tile-act { text-decoration: underline; }
 
 /* The tabs, at every width, as the kit's are. */
 .tabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--line); margin: 18px 0 0; }
@@ -626,6 +630,16 @@ body > .titlebar { box-sizing: border-box; width: 100%; max-width: 1704px; margi
 .devdrives-card p { margin: 0; }
 .devdrives-offer { font-weight: 600; font-size: 14px; }
 .devdrives-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+/* Opened from its tile, Settings or the Developer area: the card glows once, so the eye lands on it. */
+.devdrives-card.is-asked { animation: dd-asked 1.8s ease-out 1; }
+@keyframes dd-asked { from { box-shadow: 0 0 0 3px var(--accent); } to { box-shadow: 0 0 0 3px transparent; } }
+@media (prefers-reduced-motion: reduce) { .devdrives-card.is-asked { animation: none; box-shadow: 0 0 0 2px var(--accent); } }
+/* Where its switch is, in Settings and the Developer area, while the card offers something. */
+.devdrives-pointer {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; max-width: 980px; box-sizing: border-box;
+  margin-top: 14px; padding: 8px 12px; border-radius: 8px; background: var(--accent-soft); font-size: 13px;
+}
+.devdrives-pointer .link { font: inherit; font-weight: 600; }
 
 /* Where the duplicates are */
 .hotspots { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
