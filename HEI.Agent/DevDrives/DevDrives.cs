@@ -16,8 +16,10 @@
 
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Reflection;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -69,6 +71,9 @@ namespace HEI.Agent {
 		public DateTime? LastRunUtc { get; set; }
 		/// <summary>Newest first.</summary>
 		public List<DevDrivesRun> Runs { get; set; } = new();
+		/// <summary>Fast Startup's value (HiberbootEnabled) before the job paused it while armed; null while it hasn't.</summary>
+		public int? FastStartupWas { get; set; }
+		public DateTime? FastStartupPausedUtc { get; set; }
 	}
 
 	sealed class DevDrivesRun {
@@ -121,7 +126,8 @@ namespace HEI.Agent {
 	/// fills, and Windows never shrinks the file when things are deleted: here, 23 GB more than the drive used. Heiward
 	/// measures every attached expandable virtual disk (no elevation: <see cref="Measure"/>), shows it where it shows disk
 	/// space, and offers once to win it back. Turned on (one Windows prompt), it sets up a job in
-	/// %ProgramFiles%\Heiward\Dev Drives that runs as SYSTEM at the next restart, before anyone signs in: compact.ps1 trims
+	/// %ProgramFiles%\Heiward\Dev Drives that runs as SYSTEM as Windows next starts (after a restart, or a shutdown: it pauses
+	/// Fast Startup while it waits), before anyone signs in: compact.ps1 trims
 	/// each approved disk's free space, detaches it, compacts it read-only and attaches it again as Windows had it, with
 	/// the same volumes at the same letters. It does nothing until the person turns it on, touches only the disks they saw
 	/// and said yes to, runs only when enough would come back, and at most every <see cref="EveryDays"/> days.
@@ -194,6 +200,28 @@ namespace HEI.Agent {
 			catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return null; }
 		}
 
+		/// <summary>A job script's version, its <c>$JobVersion</c> line: 1 for the first, which had none.</summary>
+		internal static int ScriptVersion(string script) =>
+			Regex.Match(script, @"^\$JobVersion = (\d+)\s*$", RegexOptions.Multiline | RegexOptions.CultureInvariant) is { Success: true } m ? int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : 1;
+
+		/// <summary>The version of the job this Heiward carries, which turning it on (or updating it) puts in <see cref="Folder"/>.</summary>
+		public static int JobVersion => ScriptVersion(Encoding.UTF8.GetString(Resource("compact.ps1")));
+
+		/// <summary>The version of the job set up on this PC; null without one.</summary>
+		static int? InstalledJobVersion() {
+			try { string path = Path.Combine(Folder, "compact.ps1"); return File.Exists(path) ? ScriptVersion(File.ReadAllText(path)) : null; }
+			catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+		}
+
+		/// <summary>Fast Startup (HiberbootEnabled 1), as Windows has it now: with it on, Shut down doesn't start Windows afresh.</summary>
+		static bool FastStartupOn() {
+			try {
+				using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Power");
+				return key?.GetValue("HiberbootEnabled") is int v && v == 1;
+			}
+			catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return false; }
+		}
+
 		/// <summary>The job's plan; null while it's off.</summary>
 		public static DevDrivesPlan? Plan() => Read<DevDrivesPlan>("plan.json") is { Disks.Count: > 0 } p ? p : null;
 		public static DevDrivesState? State() => Read<DevDrivesState>("state.json");
@@ -203,8 +231,18 @@ namespace HEI.Agent {
 		// ---------------------------------------------------------------- what the page and /api/disk show
 
 		/// <summary>One look at the job and the disks, for the page, /api/disk and the tend.</summary>
-		internal sealed record Look(IReadOnlyList<VirtualDisk> Disks, DevDrivesPlan? Plan, DevDrivesState? State, bool Running, DevDrivesNotes Notes, DateTime NowUtc) {
+		/// <param name="Installed">The version of the job set up on this PC (<see cref="ScriptVersion"/>); null without one.</param>
+		/// <param name="Current">The version this Heiward carries.</param>
+		/// <param name="FastStartup">Fast Startup is on now.</param>
+		internal sealed record Look(IReadOnlyList<VirtualDisk> Disks, DevDrivesPlan? Plan, DevDrivesState? State, bool Running, DevDrivesNotes Notes, DateTime NowUtc,
+			int? Installed = null, int Current = 2, bool FastStartup = false) {
 			public DevDrivesPlan Rules => Plan ?? new DevDrivesPlan();
+			/// <summary>A shutdown starts the job too (version 2 on), not only a restart: the job set up here, or the one turning it on would set up.</summary>
+			public bool AtShutdown => (Plan != null ? Installed ?? 1 : Current) >= 2;
+			/// <summary>The job set up here is older than this Heiward's: the card offers to update it (one Windows prompt).</summary>
+			public bool UpdateReady => Plan != null && (Installed ?? 1) < Current;
+			/// <summary>The job paused Fast Startup while it's armed, and puts it back after.</summary>
+			public bool FastStartupPaused => State?.FastStartupWas != null;
 			/// <summary>What a run would win back now, of the disks it would compact (approved ones, once it's on).</summary>
 			public List<VirtualDisk> Worth => DevDrives.Worth(Disks, Rules, Plan?.Disks);
 			/// <summary>The same for every disk, approved or not: what the card offers.</summary>
@@ -217,7 +255,8 @@ namespace HEI.Agent {
 			public bool Missing => Plan != null && (Running || Plan.Disks.Any(f => !Disks.Any(d => d.File.Equals(f, StringComparison.OrdinalIgnoreCase)) && AutoAttached(f)));
 		}
 
-		public static Look Now(DateTime? nowUtc = null) => new(Measure(), Plan(), State(), RunningFile(), DevDrivesNotes.Load(), nowUtc ?? DateTime.UtcNow);
+		public static Look Now(DateTime? nowUtc = null) => new(Measure(), Plan(), State(), RunningFile(), DevDrivesNotes.Load(), nowUtc ?? DateTime.UtcNow,
+			InstalledJobVersion(), JobVersion, FastStartupOn());
 
 		/// <summary>Windows attaches the file at boot (its AutoAttachVirtualDisks entry, readable by everyone).</summary>
 		static bool AutoAttached(string file) {
@@ -264,6 +303,12 @@ namespace HEI.Agent {
 				armedBytes = look.Armed ? look.State?.ArmedBytes : null,
 				waitsUntilUtc = look.Plan != null && !look.Armed ? look.WaitsUntilUtc : null,
 				running = look.Running,
+				// A shutdown starts it too (the job set up here, or the one turning it on sets up); else a restart only.
+				atShutdown = look.AtShutdown,
+				// The job set up here is older than this Heiward's: the card offers to update it.
+				update = look.UpdateReady,
+				// "paused": the job paused Fast Startup until its run; "on"; "off".
+				fastStartup = look.FastStartupPaused ? "paused" : look.FastStartup ? "on" : "off",
 				lastRun = last == null ? null : new {
 					startedUtc = last.StartedUtc, endedUtc = last.EndedUtc, seconds = last.Seconds, outcome = last.Outcome, why = last.Why, wonBytes = last.WonBytes,
 					disks = last.Disks.Select(r => new {
@@ -309,13 +354,13 @@ namespace HEI.Agent {
 			if (look.Plan == null) {
 				long offer = look.Offer.Sum(d => d.SlackBytes);
 				if (offer > 0)
-					warnings.Add($"{WarningPrefix}{Format.Bytes(offer)} could come back from {Names(look.Offer)}, whose files hold more than they use. Turn it on at the top of Heiward's page to win it back at the next restart.");
+					warnings.Add($"{WarningPrefix}{Format.Bytes(offer)} could come back from {Names(look.Offer)}, whose files hold more than they use. Turn it on at the top of Heiward's page to win it back at the next restart or shutdown.");
 				return warnings;
 			}
 			if (look.Missing)
 				warnings.Add($"{WarningPrefix}a drive Heiward compacts isn't attached as it was. Heiward puts it back within the hour; else restart the PC.");
 			if (look.LastRun is { Outcome: "failed" } failed && failed.EndedUtc is { } ended && look.NowUtc - ended < TimeSpan.FromDays(look.Rules.EveryDays + 1))
-				warnings.Add($"{WarningPrefix}winning back space at the restart of {ended.ToLocalTime():d MMM HH:mm} didn't work: {failed.Why}");
+				warnings.Add($"{WarningPrefix}winning back space as Windows started on {ended.ToLocalTime():d MMM HH:mm} didn't work: {failed.Why}");
 			return warnings;
 		}
 
@@ -352,7 +397,7 @@ namespace HEI.Agent {
 					notes.OfferedUtc = look.NowUtc;
 					notes.Save();
 					await Toast.ShowAsync($"Your Dev Drives hold {Format.Bytes(offer)} they don't use",
-						"Windows never gives it back by itself. Heiward can, at your next restart: turn it on from the top of its page.", ReviewServer.PageUrl(cfg.Port));
+						"Windows never gives it back by itself. Heiward can, at your next restart or shutdown: turn it on from the top of its page.", ReviewServer.PageUrl(cfg.Port));
 				}
 				return;
 			}
@@ -375,9 +420,9 @@ namespace HEI.Agent {
 
 		/// <summary>A run's notification: what it won back, or why it couldn't; null for a run with nothing to say.</summary>
 		internal static (string Title, string Body)? Told(DevDrivesRun run) => run.Outcome switch {
-			"done" when run.WonBytes > 0 => ($"Won back {Format.Bytes(run.WonBytes)} from your Dev Drives", $"At the restart, in {Math.Max(1, Math.Round(run.Seconds))} seconds. Your drives are where they were."),
+			"done" when run.WonBytes > 0 => ($"Won back {Format.Bytes(run.WonBytes)} from your Dev Drives", $"As Windows started, in {Math.Max(1, Math.Round(run.Seconds))} seconds. Your drives are where they were."),
 			"failed" => ("Couldn't win back space from your Dev Drives", run.Why + " Your drives are as they were."),
-			"stopped" when run.WonBytes == 0 => ("Dev Drives: tried again at the next restart", run.Why),
+			"stopped" when run.WonBytes == 0 => ("Dev Drives: tries again at the next restart or shutdown", run.Why),
 			_ => null,
 		};
 
@@ -401,7 +446,7 @@ namespace HEI.Agent {
 		static readonly object pendingLock = new();
 		static (string What, Process Process)? pending;
 
-		/// <summary>"on" or "off" while the page's request waits for the Windows prompt and the setup; else null.</summary>
+		/// <summary>"on", "off" or "update" while the page's request waits for the Windows prompt and the setup; else null.</summary>
 		public static string? Pending() {
 			lock (pendingLock) {
 				if (pending is not { } p) return null;
@@ -413,21 +458,23 @@ namespace HEI.Agent {
 				pending = null;
 				measured = null;
 				p.Process.Dispose();
-				Noted(code == 0 ? null : $"Turning it {p.What} didn't work. Nothing else changed.");
-				AgentPaths.AppendLog($"Dev Drives: turning it {p.What} {(code == 0 ? "done" : "failed: exit " + code)}");
+				string doing = p.What == "update" ? "Updating it" : "Turning it " + p.What;
+				Noted(code == 0 ? null : $"{doing} didn't work. Nothing else changed.");
+				AgentPaths.AppendLog($"Dev Drives: {doing.ToLowerInvariant()} {(code == 0 ? "done" : "failed: exit " + code)}");
 				return null;
 			}
 		}
 
 		/// <summary>
 		/// The page's Turn on or Turn off: starts <c>hei devdrives --on</c> (with this account and the disks the card shows)
-		/// or <c>--off</c> as administrator, which Windows asks the person about. Null when it started, else why not.
+		/// or <c>--off</c> as administrator, which Windows asks the person about; its Update it, <c>--update</c>. Null when it
+		/// started, else why not.
 		/// </summary>
-		public static string? Start(bool on) {
+		public static string? Start(bool on, bool update = false) {
 			lock (pendingLock) {
-				if (pending != null && Pending() != null) return "Heiward is turning it " + pending.Value.What + " already.";
-				var args = new List<string> { "devdrives", on ? "--on" : "--off" };
-				if (on) {
+				if (pending != null && Pending() != null) return pending.Value.What == "update" ? "Heiward is updating it already." : "Heiward is turning it " + pending.Value.What + " already.";
+				var args = new List<string> { "devdrives", update ? "--update" : on ? "--on" : "--off" };
+				if (on && !update) {
 					Look look = Now();
 					var disks = look.Offer.Count > 0 ? look.Offer : look.Disks.Where(d => d.SlackBytes >= look.Rules.MinDiskBytes).ToList();
 					if (disks.Count == 0) return "No Dev Drive holds enough it doesn't use to be worth it now.";
@@ -439,7 +486,7 @@ namespace HEI.Agent {
 					foreach (string a in args) psi.ArgumentList.Add(a);
 					Process? p = Process.Start(psi);
 					if (p == null) return "Windows didn't start it.";
-					pending = (on ? "on" : "off", p);
+					pending = (update ? "update" : on ? "on" : "off", p);
 					return null;
 				}
 				catch (Win32Exception e) when (e.NativeErrorCode == 1223) { return "Windows asked for permission, and it wasn't given: nothing changed."; }
@@ -474,7 +521,7 @@ namespace HEI.Agent {
 					if (Directory.Exists(dir) && (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) { say($"{dir} is a link: Heiward won't put the job there."); return 1; }
 					Directory.CreateDirectory(dir);
 				}
-				foreach (string name in new[] { "VhdNative.cs", "compact.ps1" }) File.WriteAllBytes(Path.Combine(Folder, name), Resource(name));
+				WriteJobFiles();
 				DevDrivesPlan plan = Read<DevDrivesPlan>("plan.json") ?? new DevDrivesPlan();
 				plan.Disks = plan.Disks.Concat(disks).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 				plan.Users = plan.Users.Concat(users.Where(u => UserSid.IsMatch(u))).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -487,6 +534,30 @@ namespace HEI.Agent {
 			catch (Exception e) when (e is IOException or UnauthorizedAccessException) { say("Couldn't write the job's files: " + e.Message); return 1; }
 			int rc = RunScript("SetUp", say);
 			if (rc == 0) say($"Turned on for {string.Join(", ", disks)}.");
+			return rc;
+		}
+
+		/// <summary>The job's script and its native code, from hei.exe's own resources.</summary>
+		static void WriteJobFiles() {
+			foreach (string name in new[] { "VhdNative.cs", "compact.ps1" }) File.WriteAllBytes(Path.Combine(Folder, name), Resource(name));
+		}
+
+		/// <summary>
+		/// <c>hei devdrives --update</c>, as administrator: puts this Heiward's job in place of an older one set up here,
+		/// keeping its plan (the disks said yes to) and its state, then runs its SetUp again (the tasks, and arming as
+		/// before). The files in <see cref="Folder"/> are written only by an administrator: a newer Heiward can't update them
+		/// by itself. 0 when done.
+		/// </summary>
+		public static int Update(Action<string> say) {
+			if (!Elevated()) { say("Updating it needs administrator rights: Heiward's page asks Windows for them."); return 2; }
+			if (Plan() == null) { say("It's off: turning it on sets up this Heiward's job."); return 1; }
+			try {
+				if ((File.GetAttributes(Folder) & FileAttributes.ReparsePoint) != 0) { say($"{Folder} is a link: Heiward won't write there."); return 1; }
+				WriteJobFiles();
+			}
+			catch (Exception e) when (e is IOException or UnauthorizedAccessException) { say("Couldn't write the job's files: " + e.Message); return 1; }
+			int rc = RunScript("SetUp", say);
+			if (rc == 0) say("Updated: a shutdown starts it too, not only a restart.");
 			return rc;
 		}
 

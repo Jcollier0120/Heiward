@@ -35,7 +35,7 @@ namespace HEI.Agent {
 		bool? GameMode = null, bool? AutoUpdate = null);
 	/// <param name="Minutes">How long; null: until the user resumes.</param>
 	sealed record PauseRequest(int? Minutes);
-	sealed record DevDrivesRequest(bool On);
+	sealed record DevDrivesRequest(bool On, bool Update = false);
 	sealed record FolderOverrideRequest(string Path, bool Include, string? RemoveRule);
 	/// <param name="OnRequest">Scanned only when asked (<see cref="AgentConfig.OnRequestDrives"/>), or automatically again.</param>
 	sealed record DriveRequest(string Root, bool OnRequest = false);
@@ -542,11 +542,11 @@ namespace HEI.Agent {
 				if (AgentScanner.IsRunning()) ScanStop.Request();
 				return Results.Json(AgentView(cfg), AgentConfig.Json);
 			});
-			// The Dev Drives card's Turn on and Turn off (DevDrives): hei devdrives as administrator, which Windows asks the
-			// person about. The page follows it in /api/state's devDrives.pending.
+			// The Dev Drives card's Turn on, Turn off and Update it (DevDrives): hei devdrives as administrator, which Windows
+			// asks the person about. The page follows it in /api/state's devDrives.pending.
 			app.MapPost("/api/devdrives", (DevDrivesRequest request) => {
-				if (DevDrives.Start(request.On) is string error) return Results.Conflict(new { error });
-				AgentPaths.AppendLog($"Dev Drives: turning it {(request.On ? "on" : "off")} from the review page");
+				if (DevDrives.Start(request.On, request.Update) is string error) return Results.Conflict(new { error });
+				AgentPaths.AppendLog($"Dev Drives: {(request.Update ? "updating it" : request.On ? "turning it on" : "turning it off")} from the review page");
 				return Results.Accepted();
 			});
 			app.MapPost("/api/agent/resume", () => {

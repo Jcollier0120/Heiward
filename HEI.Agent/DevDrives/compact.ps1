@@ -8,20 +8,28 @@
 # is in that folder: it reads nothing a user can write. It compacts only the disks plan.json lists, the ones the
 # person saw on the card and said yes to.
 #
-#   -Mode SetUp    (Heiward's setup, as administrator): registers "Get ready", then arms as below.
+#   -Mode SetUp    (Heiward's setup, as administrator, also when it updates these files): registers "Get ready", then
+#                  arms as below.
 #   -Mode Arm      ("Get ready", as SYSTEM, daily; the person's Heiward may start it, nothing more): puts back anything a run
-#                  left undone, then registers the one-time restart task if enough could come back and the last run
-#                  was long enough ago.
-#   -Mode Boot     (the restart task, as SYSTEM, before anyone signs in): for each disk, biggest first: trim its free
-#                  space while attached, detach it, attach it read-only, compact it, detach it, attach it again as
+#                  left undone, then registers the one-time task for the next start of Windows if enough could come back
+#                  and the last run was long enough ago.
+#   -Mode Boot     (that task, as SYSTEM, as Windows starts, before anyone signs in): for each disk, biggest first: trim its
+#                  free space while attached, detach it, attach it read-only, compact it, detach it, attach it again as
 #                  Windows had it.
 #                  Removes its own task when done.
-#   -Mode Repair   puts back AutoAttachVirtualDisks entries and attaches approved disks that aren't.
-#   -Mode Remove   (turning it off, as administrator): repairs, then removes both tasks and this folder.
+#   -Mode Repair   puts back AutoAttachVirtualDisks entries and attaches approved disks that aren't (and Fast Startup,
+#                  when nothing is armed).
+#   -Mode Remove   (turning it off, as administrator): repairs, puts Fast Startup back, then removes both tasks and this folder.
 #   -Mode Measure  prints the attached virtual disks as JSON.
 #
 # Never leaves a drive missing when someone signs in: a sign-in that starts mid-run stops it, and the disk is attached
 # again first. On any failure the disk is attached again read-write and its AutoAttachVirtualDisks entry put back.
+#
+# A shutdown starts it too, not only a restart. With Windows' Fast Startup on, Shut down only hibernates Windows' own
+# session and the next start resumes it: no boot, so the task wouldn't run. While the task is armed, Fast Startup is
+# paused (HiberbootEnabled 0), and put back once nothing is armed any more: the run done, failed or given up, the job
+# disarmed, repaired or turned off. Only what the job changed is put back: Fast Startup that was off is never touched,
+# and a value someone set in the meantime is left as they set it.
 param(
 	[ValidateSet('SetUp', 'Arm', 'Boot', 'Repair', 'Remove', 'Measure')]
 	[string]$Mode = 'Boot',
@@ -31,7 +39,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# This job's version. Heiward reads it here and in the copy it carries, and offers to update an older job on this PC
+# (2: a shutdown starts it too).
+$JobVersion = 2
 $AutoAttach = 'HKLM:\SYSTEM\CurrentControlSet\Control\AutoAttachVirtualDisks'
+# Where Windows keeps Fast Startup's switch (HiberbootEnabled: 1 on, 0 off).
+$PowerKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
 $PlanFile = Join-Path $Folder 'plan.json'
 $StateFile = Join-Path $Folder 'state.json'
 $RunningFile = Join-Path $Folder 'running.json'
@@ -87,7 +100,7 @@ function Load-Plan {
 function Load-State {
 	$s = Read-Json $StateFile
 	if (-not $s) { $s = [pscustomobject]@{} }
-	foreach ($name in 'armedUtc', 'armedBytes', 'armedFiles', 'tries', 'lastRunUtc', 'runs') {
+	foreach ($name in 'armedUtc', 'armedBytes', 'armedFiles', 'tries', 'lastRunUtc', 'runs', 'fastStartupWas', 'fastStartupPausedUtc') {
 		if (-not ($s.PSObject.Properties.Name -contains $name)) { $s | Add-Member -NotePropertyName $name -NotePropertyValue $null }
 	}
 	if ($null -eq $s.tries) { $s.tries = 0 }
@@ -100,6 +113,50 @@ function Save-State($s) { Write-Json $StateFile $s }
 function Add-Run($s, $run) {
 	$s.runs = @(@($run) + @($s.runs) | Select-Object -First $RunsKept)
 	Save-State $s
+}
+
+# ---------------------------------------------------------------- Fast Startup
+
+# HiberbootEnabled as Windows has it: 1 on, 0 off, null when it isn't there.
+function Get-FastStartup {
+	try { return [int](Get-ItemProperty -LiteralPath $PowerKey -Name HiberbootEnabled -ErrorAction Stop).HiberbootEnabled } catch { return $null }
+}
+
+function Set-FastStartup([int]$value) {
+	Set-ItemProperty -LiteralPath $PowerKey -Name HiberbootEnabled -Value $value -Type DWord
+}
+
+# Pauses Fast Startup while the job is armed, so a shutdown boots Windows afresh and the task runs. The state notes it
+# first: a step cut short between the two then leaves Fast Startup as it was, which Resume-FastStartup leaves alone.
+function Pause-FastStartup($s) {
+	if ($null -ne $s.fastStartupWas) { return } # paused already, by this job: whatever it is now is the person's
+	$was = Get-FastStartup
+	if ($was -ne 1) { return } # off (or never set): nothing to pause
+	$s.fastStartupWas = $was
+	$s.fastStartupPausedUtc = Iso (Now)
+	Save-State $s
+	try { Set-FastStartup 0; Log 'paused Fast Startup until the run, so a shutdown starts it too' }
+	catch { Log "couldn't pause Fast Startup: $($_.Exception.Message)" }
+}
+
+# Puts back what Pause-FastStartup changed, and only that: a value someone set meanwhile stays. Fast Startup is set back
+# first, then the note cleared: cut short between the two, the next call finds it on and only clears the note.
+function Resume-FastStartup($s) {
+	if ($null -eq $s.fastStartupWas) { return }
+	$now = Get-FastStartup
+	if ($now -eq 0) {
+		try { Set-FastStartup ([int]$s.fastStartupWas); Log 'Fast Startup is back as it was' }
+		catch { Log "couldn't put Fast Startup back: $($_.Exception.Message)"; return }
+	} else { Log "Fast Startup was changed meanwhile ($(if ($null -eq $now) { 'removed' } else { $now })): left as it is" }
+	$s.fastStartupWas = $null
+	$s.fastStartupPausedUtc = $null
+	Save-State $s
+}
+
+# Paused exactly while the task is armed: a job armed before it paused Fast Startup gets it paused, and a run that
+# never came (the task gone, nothing to arm) puts it back.
+function Sync-FastStartup($s, [bool]$armed) {
+	if ($armed) { Pause-FastStartup $s } else { Resume-FastStartup $s }
 }
 
 # The person's Heiward is gone (uninstalled): nothing is left to show the job's results, so the job goes too.
@@ -498,7 +555,7 @@ function Remove-Task([string]$name) {
 }
 
 function Arm-Restart($plan, $s, $worth) {
-	$xml = Task-Xml 'Heiward: wins back the space your Dev Drives files hold beyond what they use, once, at this restart, before anyone signs in. Removes itself.' `
+	$xml = Task-Xml 'Heiward: wins back the space your Dev Drives files hold beyond what they use, once, as Windows next starts (after a restart or a shutdown), before anyone signs in. Removes itself.' `
 		'<BootTrigger><Enabled>true</Enabled></BootTrigger>' 'Boot' (Sddl $plan 'FR') 'PT3H'
 	Register-Task $plan.tasks.restart $xml
 	$s.armedUtc = Iso (Now)
@@ -506,18 +563,22 @@ function Arm-Restart($plan, $s, $worth) {
 	$s.armedFiles = @($worth | ForEach-Object { $_.File })
 	$s.tries = 0
 	Save-State $s
-	Log "armed for the next restart: $([math]::Round($s.armedBytes / 1GB, 2)) GB could come back from $($s.armedFiles -join ', ')"
+	Log "armed for the next restart or shutdown: $([math]::Round($s.armedBytes / 1GB, 2)) GB could come back from $($s.armedFiles -join ', ')"
+	Pause-FastStartup $s
 }
 
 function Disarm($plan, $s) {
 	Remove-Task $plan.tasks.restart
 	$s.armedUtc = $null; $s.armedBytes = $null; $s.armedFiles = $null; $s.tries = 0
 	Save-State $s
+	Resume-FastStartup $s
 }
 
 function Remove-All($plan) {
 	Repair $plan | Out-Null
 	Remove-Task $plan.tasks.restart
+	# Its note goes with this folder: Fast Startup is put back first.
+	try { Resume-FastStartup (Load-State) } catch { Log "couldn't put Fast Startup back: $($_.Exception.Message)" }
 	Remove-Task $plan.tasks.ready
 	try {
 		$svc = New-Object -ComObject Schedule.Service
@@ -542,9 +603,11 @@ function Do-Arm($plan) {
 	$armed = Task-Exists $plan.tasks.restart
 	if (-not $worth.Count) {
 		if ($armed) { Log 'not enough could come back any more: no longer armed'; Disarm $plan $s }
-		else { Log 'not enough could come back: nothing to arm' }
+		else { Log 'not enough could come back: nothing to arm'; Sync-FastStartup $s $false }
 		return
 	}
+	# Armed already (by an older job, too): Fast Startup paused. Not armed (the task gone, a run that never came): put back.
+	Sync-FastStartup $s $armed
 	if ($armed) { Log 'armed already'; return }
 	if ($s.lastRunUtc -and ((Now) - [datetime]::Parse($s.lastRunUtc).ToUniversalTime()).TotalDays -lt [double]$plan.everyDays) {
 		Log "the last run was under $($plan.everyDays) days ago: waiting"
@@ -558,11 +621,11 @@ function Do-Boot($plan) {
 	$t0 = Get-Date
 	$run = [pscustomobject]@{ startedUtc = (Iso (Now)); endedUtc = $null; seconds = 0; outcome = 'done'; why = ''; wonBytes = 0L; disks = @() }
 
-	# The PC restarted while a run worked: put everything back, and that's this run.
+	# The PC restarted or shut down while a run worked: put everything back, and that's this run.
 	if (Test-Path -LiteralPath $RunningFile) {
 		Log 'the last run didn''t finish: putting everything back'
 		Repair $plan | Out-Null
-		$run.outcome = 'stopped'; $run.why = 'The PC restarted while it worked last time. The drives were put back as they were.'
+		$run.outcome = 'stopped'; $run.why = 'The PC restarted or shut down while it worked last time. The drives were put back as they were.'
 		Finish-Run $plan $s $run $t0 $true
 		return
 	}
@@ -570,9 +633,9 @@ function Do-Boot($plan) {
 	if (Test-SignedIn) {
 		$s.tries = [int]$s.tries + 1
 		Log "someone was signed in already (try $($s.tries))"
-		$run.outcome = 'waited'; $run.why = 'Someone was signed in already, so it waits for the next restart.'
+		$run.outcome = 'waited'; $run.why = 'Someone was signed in already, so it waits for the next restart or shutdown.'
 		$give = $s.tries -ge [int]$plan.maxTries
-		if ($give) { $run.why = 'Someone was signed in already at each of the last restarts, so it stopped trying for now.' }
+		if ($give) { $run.why = 'Someone was signed in already each of the last times Windows started, so it stopped trying for now.' }
 		Finish-Run $plan $s $run $t0 $give
 		return
 	}
@@ -601,7 +664,8 @@ function Do-Boot($plan) {
 	$skipped = @($run.disks | Where-Object { $_.outcome -eq 'skipped' })
 	if ($run.outcome -eq 'done' -and $failed.Count) { $run.outcome = 'failed'; $run.why = $failed[0].why }
 	elseif ($run.outcome -eq 'done' -and $skipped.Count -eq $run.disks.Count) { $run.outcome = 'skipped'; $run.why = $skipped[0].why }
-	# Stopped by a sign-in before anything was won: it tries again at the next restart (up to maxTries).
+	# Stopped by a sign-in before anything was won: it tries again at the next restart or shutdown (up to maxTries),
+	# armed (and Fast Startup paused) until then.
 	$again = $run.outcome -eq 'stopped' -and $run.wonBytes -eq 0
 	if ($again) { $s.tries = [int]$s.tries + 1 }
 	Finish-Run $plan $s $run $t0 (-not $again -or $s.tries -ge [int]$plan.maxTries)
@@ -633,13 +697,13 @@ try {
 			Backup-AutoAttach $plan | Out-Null
 			# Once a day by itself too, so the job goes on (and goes, once Heiward is uninstalled) without Heiward's page.
 			$daily = '<CalendarTrigger><StartBoundary>2026-01-01T13:00:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>'
-			Register-Task $plan.tasks.ready (Task-Xml 'Heiward: gets your Dev Drives ready to win back space at the next restart, when enough can come back. Your Heiward may start it; it changes nothing else.' $daily 'Arm' (Sddl $plan 'FRFX') 'PT30M' $true)
+			Register-Task $plan.tasks.ready (Task-Xml 'Heiward: gets your Dev Drives ready to win back space at the next restart or shutdown, when enough can come back. Your Heiward may start it; it changes nothing else.' $daily 'Arm' (Sddl $plan 'FRFX') 'PT30M' $true)
 			Log "set up for $(@($plan.disks) -join ', ')"
 			Do-Arm $plan
 		}
 		'Arm' { Backup-AutoAttach $plan | Out-Null; Do-Arm $plan }
 		'Boot' { Do-Boot $plan }
-		'Repair' { Repair $plan | Out-Null }
+		'Repair' { Repair $plan | Out-Null; Sync-FastStartup (Load-State) (Task-Exists $plan.tasks.restart) }
 		'Remove' { Remove-All $plan }
 	}
 	exit 0

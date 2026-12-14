@@ -46,13 +46,14 @@ public sealed class DevDrivesTileTests {
 		string script = Script;
 		var js = new Engine();
 		js.Execute(FakeDom);
-		foreach (string name in new[] { "el", "bytes", "devDrivesOffer", "devDrivesTile", "devDrivesPointer" }) js.Execute(ThePage.Function(script, name));
+		foreach (string name in new[] { "el", "bytes", "devDrivesWhen", "devDrivesOffer", "devDrivesTile", "devDrivesPointer" }) js.Execute(ThePage.Function(script, name));
 		return js;
 	}
 
 	/// <summary>/api/state's devDrives: the job off, with 54.4 GB the card offers, unless the test says otherwise.</summary>
-	static object DevDrives(bool on = false, long worth = Worth, string? pending = null, bool armed = false, long? armedBytes = null, bool running = false) => new {
-		on, pending, manor = false, worthBytes = worth, armed, armedBytes, running,
+	static object DevDrives(bool on = false, long worth = Worth, string? pending = null, bool armed = false, long? armedBytes = null, bool running = false,
+		bool atShutdown = true, string fastStartup = "on") => new {
+		on, pending, manor = false, worthBytes = worth, armed, armedBytes, running, atShutdown, fastStartup, update = !atShutdown,
 		disks = new[] { new { name = "E: Dev Data", slackBytes = 34 * GB }, new { name = "D: Developer Projects", slackBytes = 20 * GB } },
 		thresholds = new { worthBytes = 10 * GB, everyDays = 3 },
 	};
@@ -72,7 +73,7 @@ public sealed class DevDrivesTileTests {
 	public void TheJobOff_WithSomethingToWinBack_IsATileThatSaysHowMuch_AndLeadsToTurningItOn() {
 		Dictionary<string, string> tile = Tile(PageEngine(), DevDrives())!;
 		Assert.Equal("54.4 GB", tile["value"]);
-		Assert.Equal("could come back at a restart", tile["note"]);
+		Assert.Equal("could come back at a restart or shutdown", tile["note"]);
 		Assert.Equal("Turn it on", tile["act"]);
 		Assert.Equal("offer", tile["tone"]);
 	}
@@ -99,11 +100,14 @@ public sealed class DevDrivesTileTests {
 		Engine js = PageEngine();
 		Dictionary<string, string> armed = Tile(js, DevDrives(on: true, armed: true, armedBytes: 50 * GB))!;
 		Assert.Equal("Up to 50.0 GB", armed["value"]);
-		Assert.Equal("comes back at the next restart. Use Restart, not Shut down.", armed["note"]);
+		Assert.Equal("comes back at the next restart or shutdown.", armed["note"]);
 		Assert.False(armed.ContainsKey("tone"));
 		Assert.False(armed.ContainsKey("act"));
 		// Armed without its own figure: what could come back.
 		Assert.Equal("Up to 54.4 GB", Tile(js, DevDrives(on: true, armed: true))!["value"]);
+		// An older job, which a restart alone starts (until it's updated), says so; and the tile stays while it's updated.
+		Assert.Equal("comes back at the next restart. Use Restart, not Shut down.", Tile(js, DevDrives(on: true, armed: true, atShutdown: false))!["note"]);
+		Assert.Equal("Up to 54.4 GB", Tile(js, DevDrives(on: true, armed: true, atShutdown: false, pending: "update"))!["value"]);
 		// Running now, waiting for enough, or getting ready: the card says so; the top says nothing.
 		Assert.Null(Tile(js, DevDrives(on: true, armed: true, running: true)));
 		Assert.Null(Tile(js, DevDrives(on: true)));
@@ -114,7 +118,7 @@ public sealed class DevDrivesTileTests {
 	public void SettingsAndTheDeveloperArea_SayWhereTheSwitchIs_OnlyWhileTheCardOffersSomething() {
 		Engine js = PageEngine();
 		Assert.Equal(new[] {
-			"|Dev Drives: 54.4 GB could come back at a restart, once you turn it on. Its switch is on the Drives tab.",
+			"|Dev Drives: 54.4 GB could come back at a restart or shutdown, once you turn it on. Its switch is on the Drives tab.",
 			"link|Show me",
 		}, Pointer(js, DevDrives()));
 		Assert.Equal(1.0, js.Evaluate("devDrivesPointer(JSON.parse(d)).children[1].listeners").AsNumber());
