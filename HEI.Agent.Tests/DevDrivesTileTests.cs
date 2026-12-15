@@ -52,8 +52,8 @@ public sealed class DevDrivesTileTests {
 
 	/// <summary>/api/state's devDrives: the job off, with 54.4 GB the card offers, unless the test says otherwise.</summary>
 	static object DevDrives(bool on = false, long worth = Worth, string? pending = null, bool armed = false, long? armedBytes = null, bool running = false,
-		bool atShutdown = true, string fastStartup = "on") => new {
-		on, pending, manor = false, worthBytes = worth, armed, armedBytes, running, atShutdown, fastStartup, update = !atShutdown,
+		bool atShutdown = true, string fastStartup = "on", bool measured = false) => new {
+		on, pending, manor = false, worthBytes = worth, measured, armed, armedBytes, running, atShutdown, fastStartup, update = !atShutdown,
 		disks = new[] { new { name = "E: Dev Data", slackBytes = 34 * GB }, new { name = "D: Developer Projects", slackBytes = 20 * GB } },
 		thresholds = new { worthBytes = 10 * GB, everyDays = 3 },
 	};
@@ -73,7 +73,9 @@ public sealed class DevDrivesTileTests {
 	public void TheJobOff_WithSomethingToWinBack_IsATileThatSaysHowMuch_AndLeadsToTurningItOn() {
 		Dictionary<string, string> tile = Tile(PageEngine(), DevDrives())!;
 		Assert.Equal("54.4 GB", tile["value"]);
-		Assert.Equal("could come back at a restart or shutdown", tile["note"]);
+		// Off, all Heiward can know is how much its files don't use: some of that could come back, not all (this PC's first
+		// run, 2026-12-15: 9.7 GB of 50).
+		Assert.Equal("that your Dev Drives' files don't use: some of it could come back", tile["note"]);
 		Assert.Equal("Turn it on", tile["act"]);
 		Assert.Equal("offer", tile["tone"]);
 	}
@@ -101,6 +103,8 @@ public sealed class DevDrivesTileTests {
 		Dictionary<string, string> armed = Tile(js, DevDrives(on: true, armed: true, armedBytes: 50 * GB))!;
 		Assert.Equal("Up to 50.0 GB", armed["value"]);
 		Assert.Equal("comes back at the next restart or shutdown.", armed["note"]);
+		// The job measures what can come back: about that much.
+		Assert.Equal("About 9.7 GB", Tile(js, DevDrives(on: true, armed: true, armedBytes: (long)(9.7 * GB), measured: true))!["value"]);
 		Assert.False(armed.ContainsKey("tone"));
 		Assert.False(armed.ContainsKey("act"));
 		// Armed without its own figure: what could come back.
@@ -118,7 +122,7 @@ public sealed class DevDrivesTileTests {
 	public void SettingsAndTheDeveloperArea_SayWhereTheSwitchIs_OnlyWhileTheCardOffersSomething() {
 		Engine js = PageEngine();
 		Assert.Equal(new[] {
-			"|Dev Drives: 54.4 GB could come back at a restart or shutdown, once you turn it on. Its switch is on the Drives tab.",
+			"|Dev Drives: their files hold 54.4 GB they don't use, and some of it could come back at a restart or shutdown, once you turn it on. Its switch is on the Drives tab.",
 			"link|Show me",
 		}, Pointer(js, DevDrives()));
 		Assert.Equal(1.0, js.Evaluate("devDrivesPointer(JSON.parse(d)).children[1].listeners").AsNumber());

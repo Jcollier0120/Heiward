@@ -84,8 +84,14 @@ namespace HeiVhd {
 			get { foreach (Volume v in Volumes) if (!v.Known) return false; return Volumes.Count > 0 && FileBytes > 0; }
 		}
 
-		/// <summary>How much more the file holds than the volumes in it use: what a compaction can give back, at most.</summary>
+		/// <summary>How much more the file holds than the volumes in it use: what a compaction could give back were the volumes' data packed tight.</summary>
 		public long SlackBytes { get { return Measured ? Math.Max(0, FileBytes - UsedBytes) : 0; } }
+
+		/// <summary>Which of the file's blocks hold data (<see cref="Disks.MeasureBlocks"/>, as administrator): null until measured.</summary>
+		public Blocks Blocks;
+
+		/// <summary>What a compaction can really give back: the file's blocks holding no data, once measured (never more than the slack); 0 until then.</summary>
+		public long WinBytes { get { return Blocks != null ? Math.Min(Blocks.FreeBytes, SlackBytes) : 0; } }
 
 		/// <summary>How much more the file can still grow.</summary>
 		public long GrowBytes { get { return MaxBytes > 0 ? Math.Max(0, MaxBytes - FileBytes) : 0; } }
@@ -132,6 +138,75 @@ namespace HeiVhd {
 				disk.Volumes.Add(Native.VolumeAt(guid));
 			}
 			return order;
+		}
+
+		/// <summary>
+		/// Measures which of a disk's blocks hold data (<see cref="Disk.Blocks"/>): its file's block size, and each volume's
+		/// clusters in use (the file system's own map of them, FSCTL_GET_VOLUME_BITMAP) laid on the blocks from where its
+		/// partition starts. Reads that map and nothing else, writes nothing, locks nothing. Needs administrator rights
+		/// (SYSTEM in the job): a volume's map is read through a handle that reads. False, with <paramref name="error"/>
+		/// set (the Win32 error of what failed, -1 for an answer that didn't add up), when any volume's map can't be read:
+		/// <see cref="Disk.Blocks"/> stays as it was then.
+		/// </summary>
+		public static bool MeasureBlocks(Disk disk, out int error) {
+			long virtualBytes, blockBytes;
+			error = VirtualDiskFile.Size(disk.File, out virtualBytes, out blockBytes);
+			if (error != 0) return false;
+			if (blockBytes <= 0 || virtualBytes <= 0 || disk.Volumes.Count == 0) { error = -1; return false; }
+			long count = (virtualBytes + blockBytes - 1) / blockBytes;
+			if (count > int.MaxValue) { error = -1; return false; }
+			var data = new bool[count];
+			// The partition table: the disk's first block, and its last (GPT's copy, at the disk's end).
+			data[0] = true;
+			data[count - 1] = true;
+			foreach (Volume v in disk.Volumes) {
+				error = Native.MarkUsedBlocks(v.Guid, blockBytes, data);
+				if (error != 0) return false;
+			}
+			var b = new Blocks();
+			b.BlockBytes = blockBytes;
+			b.DiskBlocks = count;
+			foreach (bool used in data) if (used) b.DataBlocks++;
+			b.FileBytes = disk.FileBytes;
+			b.HeaderBytes = string.Equals(disk.Format, "vhd", StringComparison.OrdinalIgnoreCase) ? VhdHeaderBytes : VhdxHeaderBytes;
+			disk.Blocks = b;
+			return true;
+		}
+
+		/// <summary>
+		/// What a file holds besides its blocks, at most: a VHDX's headers, log, block table and metadata take a few
+		/// megabytes (here, 4 MB for 75 to 150 GB disks); a VHD's footer, header and block table, less.
+		/// </summary>
+		public const long VhdxHeaderBytes = 8L << 20, VhdHeaderBytes = 2L << 20;
+	}
+
+	/// <summary>
+	/// A virtual disk's file, block by block. The file holds its disk in blocks (32 MB for a Dev Drive's VHDX), and a
+	/// compaction can give back only a block that holds no data at all: one cluster in use keeps its whole block. A file
+	/// system spreads what it writes (ReFS more than most), so a drive using half its file may have data in nearly every
+	/// block, and a compaction then gives back next to nothing of "the file minus what's used".
+	/// </summary>
+	public sealed class Blocks {
+		/// <summary>The size of the file's blocks.</summary>
+		public long BlockBytes;
+		/// <summary>The blocks the whole disk has, as big as it can grow.</summary>
+		public long DiskBlocks;
+		/// <summary>The blocks holding data: a cluster a volume uses, or the partition table.</summary>
+		public long DataBlocks;
+		/// <summary>The file's size when measured.</summary>
+		public long FileBytes;
+		/// <summary>What the file holds besides its blocks: its headers, log, block table and metadata.</summary>
+		public long HeaderBytes;
+
+		public long DataBytes { get { return DataBlocks * BlockBytes; } }
+
+		/// <summary>What a compaction can give back: the file's whole blocks beyond those holding data and its headers.</summary>
+		public long FreeBytes {
+			get {
+				if (BlockBytes <= 0) return 0;
+				long free = FileBytes - HeaderBytes - DataBytes;
+				return free <= 0 ? 0 : free / BlockBytes * BlockBytes;
+			}
 		}
 	}
 
@@ -510,6 +585,91 @@ namespace HeiVhd {
 			finally { Marshal.FreeHGlobal(info); }
 		}
 
+		// ---------------------------------------------------------------- which blocks hold data
+
+		const int IoctlDiskPartitionInfoEx = 0x00070048, FsctlGetVolumeBitmap = 0x0009006F, ErrorMoreData = 234;
+		[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+		static extern bool GetDiskFreeSpaceW(string root, out uint sectorsPerCluster, out uint bytesPerSector, out uint freeClusters, out uint totalClusters);
+
+		/// <summary>
+		/// Marks in <paramref name="data"/> (a flag for each block of <paramref name="blockBytes"/> on the volume's disk) the
+		/// blocks holding a cluster the volume uses. The Win32 error, 0 when it worked; -1 for an answer that didn't add up.
+		/// Administrator rights: a volume opened without the right to read is answered by the disk, not its file system.
+		/// </summary>
+		public static int MarkUsedBlocks(string guid, long blockBytes, bool[] data) {
+			uint sectorsPerCluster, bytesPerSector, freeClusters, totalClusters;
+			if (!GetDiskFreeSpaceW(WithSlash(guid), out sectorsPerCluster, out bytesPerSector, out freeClusters, out totalClusters)) return Marshal.GetLastWin32Error();
+			long clusterBytes = (long)sectorsPerCluster * bytesPerSector;
+			// Eight clusters (a byte of the map) must fall in no more than two blocks: below, a byte marks its first and last.
+			if (clusterBytes <= 0 || clusterBytes * 8 > blockBytes) return -1;
+			using (SafeFileHandle h = CreateFileW(NoSlash(guid), GenericRead, ShareRead | ShareWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero)) {
+				if (h.IsInvalid) return Marshal.GetLastWin32Error();
+				int returned;
+				// PARTITION_INFORMATION_EX: PartitionStyle, then StartingOffset, PartitionLength.
+				IntPtr part = Marshal.AllocHGlobal(256);
+				long offset;
+				try {
+					if (!DeviceIoControl(h, IoctlDiskPartitionInfoEx, IntPtr.Zero, 0, part, 256, out returned, IntPtr.Zero)) return Marshal.GetLastWin32Error();
+					offset = Marshal.ReadInt64(part, 8);
+				}
+				finally { Marshal.FreeHGlobal(part); }
+				if (offset < 0) return -1;
+				// VOLUME_BITMAP_BUFFER: StartingLcn, BitmapSize (clusters from there to the volume's end), then the bits. A
+				// megabyte at a time: 8 million clusters.
+				const int Chunk = 1 << 20;
+				IntPtr input = Marshal.AllocHGlobal(8);
+				IntPtr output = Marshal.AllocHGlobal(16 + Chunk);
+				byte[] bits = new byte[Chunk];
+				try {
+					long lcn = 0;
+					while (true) {
+						Marshal.WriteInt64(input, 0, lcn);
+						bool ok = DeviceIoControl(h, FsctlGetVolumeBitmap, input, 8, output, 16 + Chunk, out returned, IntPtr.Zero);
+						int e = ok ? 0 : Marshal.GetLastWin32Error();
+						if (!ok && e != ErrorMoreData) return e;
+						long start = Marshal.ReadInt64(output, 0);
+						long size = Marshal.ReadInt64(output, 8);
+						long bytes = Math.Min((long)returned - 16, (size + 7) / 8);
+						if (start < 0 || start > lcn || bytes <= 0 || returned < 16) return -1;
+						Marshal.Copy(new IntPtr(output.ToInt64() + 16), bits, 0, (int)bytes);
+						long clusters = Math.Min(size, bytes * 8);
+						Mark(bits, start, clusters, clusterBytes, offset, blockBytes, data);
+						if (ok || clusters >= size) return 0;
+						long next = start + clusters;
+						if (next <= lcn) return -1;
+						lcn = next;
+					}
+				}
+				finally { Marshal.FreeHGlobal(input); Marshal.FreeHGlobal(output); }
+			}
+		}
+
+		/// <summary>
+		/// Marks in <paramref name="data"/> the blocks holding a cluster set in <paramref name="bits"/>: a piece of a volume's
+		/// map, its bit 0 cluster <paramref name="start"/>, <paramref name="clusters"/> of them, on a volume whose partition
+		/// starts <paramref name="offset"/> bytes into its disk. Eight clusters (a byte) fall in no more than two blocks, so
+		/// a byte marks the blocks of its first and last cluster set, and those of any between.
+		/// </summary>
+		public static void Mark(byte[] bits, long start, long clusters, long clusterBytes, long offset, long blockBytes, bool[] data) {
+			long bytes = Math.Min(bits.LongLength, (clusters + 7) / 8);
+			for (long i = 0; i < bytes; i++) {
+				int v = bits[i];
+				if (v == 0) continue;
+				int high = 7;
+				while ((v & (1 << high)) == 0) high--;
+				int low = 0;
+				while ((v & (1 << low)) == 0) low++;
+				// Only the clusters the volume has: the map's last byte may run past its end.
+				if (i * 8 + low >= clusters) break;
+				if (i * 8 + high >= clusters) high = (int)(clusters - 1 - i * 8);
+				long c0 = start + i * 8;
+				long first = (offset + (c0 + low) * clusterBytes) / blockBytes;
+				long last = (offset + (c0 + high) * clusterBytes + clusterBytes - 1) / blockBytes;
+				if (first < data.Length) data[first] = true;
+				if (last < data.Length) data[last] = true;
+			}
+		}
+
 		/// <summary>Mounts a volume at a mount point again ("E:\"); the Win32 error, 0 when it worked.</summary>
 		public static int MountAt(string mountPoint, string guid) {
 			return SetVolumeMountPointW(WithSlash(mountPoint), WithSlash(guid)) ? 0 : Marshal.GetLastWin32Error();
@@ -618,6 +778,41 @@ namespace HeiVhd {
 		}
 
 		public int Detach() { return DetachVirtualDisk(handle, 0, 0); }
+
+		[DllImport("virtdisk.dll")]
+		static extern int GetVirtualDiskInformation(SafeFileHandle disk, ref int size, IntPtr info, out int used);
+
+		/// <summary>
+		/// A virtual disk's size and its file's block size (GET_VIRTUAL_DISK_INFO_SIZE), opened only to ask, attached or not.
+		/// The Win32 error, 0 when it worked.
+		/// </summary>
+		public static int Size(string path, out long virtualBytes, out long blockBytes) {
+			virtualBytes = 0; blockBytes = 0;
+			var type = new StorageType();
+			type.DeviceId = path.EndsWith(".vhd", StringComparison.OrdinalIgnoreCase) ? 2 : 3;
+			type.VendorId = Microsoft;
+			var p = new OpenParameters();
+			p.Version = 2;
+			p.GetInfoOnly = 1;
+			SafeFileHandle h;
+			int error = OpenVirtualDisk(ref type, path, 0, 0, ref p, out h);
+			if (error != 0) { if (h != null) h.Dispose(); return error; }
+			using (h) {
+				// GET_VIRTUAL_DISK_INFO: Version, then Size { VirtualSize, PhysicalSize, BlockSize, SectorSize }.
+				int size = 64, used;
+				IntPtr info = Marshal.AllocHGlobal(size);
+				try {
+					for (int i = 0; i < size; i += 4) Marshal.WriteInt32(info, i, 0);
+					Marshal.WriteInt32(info, 0, 1 /* GET_VIRTUAL_DISK_INFO_SIZE */);
+					error = GetVirtualDiskInformation(h, ref size, info, out used);
+					if (error != 0) return error;
+					virtualBytes = Marshal.ReadInt64(info, 8);
+					blockBytes = (uint)Marshal.ReadInt32(info, 24);
+					return 0;
+				}
+				finally { Marshal.FreeHGlobal(info); }
+			}
+		}
 
 		/// <summary>
 		/// Compacts the file, attached read-only or detached, checking <paramref name="stop"/> every half second: when it

@@ -11,8 +11,8 @@
 #   -Mode SetUp    (Heiward's setup, as administrator, also when it updates these files): builds its helpers (the native
 #                  code, and the services' program, from the files beside it), registers "Get ready", then arms as below.
 #   -Mode Arm      ("Get ready", as SYSTEM, daily; the person's Heiward may start it, nothing more): puts back anything a run
-#                  left undone, then arms the next shutdown or restart if enough could come back and the last run was long
-#                  enough ago: plans a step for each disk, starts a service for each, and registers the one-time task for
+#                  left undone, measures what each disk can really give back (below), then arms the next shutdown or
+#                  restart if enough could come back and the last run was long enough ago: plans a step for each disk, starts a service for each, and registers the one-time task for
 #                  the next start of Windows.
 #   -Mode Shutdown (step <Step>'s service, as SYSTEM, as Windows shuts down or restarts, once everyone has signed out;
 #                  Windows waits for it, and asks the steps one after another): that step's disk: trim its free space
@@ -28,7 +28,14 @@
 #                  detailed status messages and the services, when nothing is armed).
 #   -Mode Remove   (turning it off, as administrator): repairs, puts Fast Startup and the detailed status messages back,
 #                  then removes the services, both tasks and this folder.
-#   -Mode Measure  prints the attached virtual disks as JSON.
+#   -Mode Measure  prints the attached virtual disks as JSON (block by block too, as administrator).
+#
+# What can come back: a disk's file holds it in blocks (32 MB for a Dev Drive), and a compaction gives back only blocks
+# that hold no data at all. A file system spreads what it writes, ReFS more than most: on this job's first PC, drives
+# using about half their files had data in most of their blocks, and a run that promised 50 GB ("the file minus what's
+# used") won back 9.7. So the job reads each volume's map of the clusters it uses (as SYSTEM: Heiward's page can't),
+# counts the blocks holding none (VhdNative.cs's MeasureBlocks), and decides, promises and times everything by those
+# (Measure-Blocks). state.json's blocks keeps what it found, for the page.
 #
 # Why as Windows shuts down: as Windows starts, a person signing in within half a minute (a PIN, a face) beat the run
 # every time, and nothing on Windows Home holds the sign-in screen for it (a startup script needs Group Policy's script
@@ -69,8 +76,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # This job's version. Heiward reads it here and in the copy it carries, and offers to update an older job on this PC
-# (2: a shutdown starts it too; 3: it runs as Windows shuts down or restarts, once everyone has signed out).
-$JobVersion = 3
+# (2: a shutdown starts it too; 3: it runs as Windows shuts down or restarts, once everyone has signed out; 4: it goes by
+# what can really come back, its files' blocks that hold no data, and notes that for the page).
+$JobVersion = 4
 $AutoAttach = 'HKLM:\SYSTEM\CurrentControlSet\Control\AutoAttachVirtualDisks'
 # The services Windows waits for as it shuts down, a step each: this and the step's number (HeiwardDevDrives1, 2, ...),
 # all the program built into this folder at setup (service.cs).
@@ -83,9 +91,10 @@ $Showing = "Heiward is giving back Dev Drive space. Don't turn off your PC."
 # A run as Windows shuts down stops compacting this long after it started, the drive put back first (Windows waits up to
 # 20 minutes for each step: service.cs's WaitMinutes).
 $ShutdownMinutes = 10
-# How long a disk takes, a second for each gigabyte its file holds times this, until a run here measured its own
-# (DevDrives.cs's SecondsPerGB): what the screen says is left, and the card how much longer a shutdown takes.
-$SecondsPerGB = 2
+# How long a disk takes, in seconds for each gigabyte it gives back, until a run here measured its own (DevDrives.cs's
+# SecondsPerGB): what the screen says is left, and the card how much longer a shutdown takes. This job's first PC
+# (2026-12-15): 148 s for 8.00 GB and 29 s for 1.72 GB, about 18 s a gigabyte.
+$SecondsPerGB = 20
 $LeastSeconds = 30
 # Where Windows keeps Fast Startup's switch (HiberbootEnabled: 1 on, 0 off).
 $PowerKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
@@ -171,6 +180,7 @@ function Load-State {
 	foreach ($name in 'armedUtc', 'armedBytes', 'armedFiles', 'tries', 'lastRunUtc', 'runs', 'fastStartupWas', 'fastStartupPausedUtc', 'detailsSetUtc', 'detailsWas', 'ranAtShutdownUtc', 'steps', 'run') {
 		if (-not ($s.PSObject.Properties.Name -contains $name)) { $s | Add-Member -NotePropertyName $name -NotePropertyValue $null }
 	}
+	if (-not ($s.PSObject.Properties.Name -contains 'blocks')) { $s | Add-Member -NotePropertyName 'blocks' -NotePropertyValue @() }
 	if ($null -eq $s.tries) { $s.tries = 0 }
 	if ($null -eq $s.runs) { $s.runs = @() }
 	return $s
@@ -271,18 +281,20 @@ function Sync-Details($s, [bool]$armed) {
 	if ($armed) { Show-Details $s } else { Hide-Details $s }
 }
 
-# How long a disk takes, in seconds: at the speed this PC's runs measured (each disk's seconds for its file's size; the
-# disks of the run working now too), else $SecondsPerGB; never less than $LeastSeconds. As DevDrives.cs's Seconds, for
-# the card.
+# How long a disk takes, in seconds for each gigabyte it gives back: at the speed this PC's runs measured (each disk that
+# gave back a gigabyte or more, its seconds for what it gave back; the disks of the run working now too), else
+# $SecondsPerGB. A compaction moves a block from the file's end into each block given back: its time goes with what it
+# gives back, not with the file's size. As DevDrives.cs's Rate, for the card.
 function Get-Rate($s) {
-	$done = @(@(@($s.run) + @($s.runs) | Where-Object { $_ }) | ForEach-Object { @($_.disks) } | Where-Object { $_ -and $_.outcome -eq 'done' -and [double]$_.seconds -gt 0 -and [long]$_.beforeBytes -gt 0 })
+	$done = @(@(@($s.run) + @($s.runs) | Where-Object { $_ }) | ForEach-Object { @($_.disks) } | Where-Object { $_ -and $_.outcome -eq 'done' -and [double]$_.seconds -gt 0 -and [long]$_.wonBytes -ge 1GB })
 	if (-not $done.Count) { return [double]$SecondsPerGB }
 	$seconds = ($done | Measure-Object seconds -Sum).Sum
-	$gb = ($done | Measure-Object beforeBytes -Sum).Sum / 1GB
+	$gb = ($done | Measure-Object wonBytes -Sum).Sum / 1GB
 	return [double]($seconds / $gb)
 }
 
-function Estimate-Seconds($d, [double]$rate) { return [math]::Max([double]$LeastSeconds, $rate * $d.FileBytes / 1GB) }
+# About how long a disk takes: what it can give back (Blocks) at <rate>, never less than $LeastSeconds.
+function Estimate-Seconds($d, [double]$rate) { return [math]::Max([double]$LeastSeconds, $rate * $d.WinBytes / 1GB) }
 
 # How long a step takes, as the screen says it.
 function Time-Text([double]$seconds) {
@@ -337,7 +349,7 @@ function Name-Next($s, [int]$next) {
 	$st = $steps[$next]
 	$seconds = $null
 	if ($s.run.outcome -ne 'stopped' -and @($s.run.files | Where-Object { Same $_ $st.file }).Count -and -not (Test-OutOfTime)) {
-		$d = @(Get-Attached | Where-Object { Same $_.File $st.file }) | Select-Object -First 1
+		$d = @(Measure-Blocks $s @(Get-Attached | Where-Object { Same $_.File $st.file })) | Select-Object -First 1
 		if ($d) { $seconds = [math]::Min((Estimate-Seconds $d (Get-Rate $s)), ($script:Until - (Get-Date)).TotalSeconds + 60) }
 	}
 	Set-StepName $next (Step-Line $st.name $next $steps.Count $seconds)
@@ -359,19 +371,50 @@ function Is-Approved($plan, [string]$file) {
 	return $false
 }
 
-# The approved disks attached now that are worth compacting: expandable, not Windows' own, with enough slack; and only
-# those on a host drive where together they reach the bar (lower when the host drive is low on space).
+# Measures which blocks of each of <disks> hold data (Blocks: what a compaction can really give back, WinBytes), and
+# notes it in state.json's blocks for Heiward's page, which can't read a volume's map itself. Returns <disks>. A disk
+# whose map can't be read has nothing to give back (WinBytes 0), so it isn't compacted: nothing is promised for it.
+function Measure-Blocks($s, $disks) {
+	$kept = @(@($s.blocks) | Where-Object { $_ })
+	foreach ($d in @($disks)) {
+		if (-not $d) { continue }
+		$e = 0
+		$ok = $false
+		try { $ok = [HeiVhd.Disks]::MeasureBlocks($d, [ref]$e) } catch { $e = -1; Log "measuring $($d.File) went wrong: $($_.Exception.Message)" }
+		$kept = @($kept | Where-Object { -not (Same $_.file $d.File) })
+		if ($ok) {
+			$kept += [pscustomobject]@{ file = $d.File; fileBytes = [long]$d.FileBytes; usedBytes = [long]$d.UsedBytes; dataBytes = [long]$d.Blocks.DataBytes; freeBytes = [long]$d.WinBytes; blockBytes = [long]$d.Blocks.BlockBytes; measuredUtc = (Iso (Now)); error = 0 }
+		}
+		else {
+			Log "couldn't read which blocks of $($d.File) hold data: $(if ($e -eq -1) { 'an answer that didn''t add up' } else { [HeiVhd.VirtualDiskFile]::Message($e) })"
+			$kept += [pscustomobject]@{ file = $d.File; fileBytes = [long]$d.FileBytes; usedBytes = [long]$d.UsedBytes; dataBytes = 0L; freeBytes = 0L; blockBytes = 0L; measuredUtc = (Iso (Now)); error = $e }
+		}
+	}
+	$s.blocks = @($kept)
+	return @($disks)
+}
+
+# The disks attached now, the approved ones measured block by block (Measure-Blocks).
+function Measure-Attached($plan, $s) {
+	$attached = @(Get-Attached)
+	[void](Measure-Blocks $s @($attached | Where-Object { $_.Expandable -and -not $_.System -and (Is-Approved $plan $_.File) }))
+	return $attached
+}
+
+# The approved disks attached now that are worth compacting: expandable, not Windows' own, with enough to give back
+# (WinBytes: whole blocks holding no data, as Measure-Blocks found them); and only those on a host drive where together
+# they reach the bar (lower when the host drive is low on space).
 function Get-Worth($plan, $attached) {
-	$fit = @($attached | Where-Object { $_.Expandable -and -not $_.System -and (Is-Approved $plan $_.File) -and $_.SlackBytes -ge [long]$plan.minDiskBytes })
+	$fit = @($attached | Where-Object { $_.Expandable -and -not $_.System -and (Is-Approved $plan $_.File) -and $_.WinBytes -ge [long]$plan.minDiskBytes })
 	$chosen = @()
 	foreach ($group in ($fit | Group-Object HostVolume)) {
 		$d0 = $group.Group[0]
 		$low = $d0.HostTotalBytes -gt 0 -and (100.0 * $d0.HostFreeBytes / $d0.HostTotalBytes) -lt [double]$plan.lowHostPercent
 		$bar = if ($low) { [long]$plan.lowHostWorthBytes } else { [long]$plan.worthBytes }
-		$sum = ($group.Group | Measure-Object SlackBytes -Sum).Sum
+		$sum = ($group.Group | Measure-Object WinBytes -Sum).Sum
 		if ($sum -ge $bar) { $chosen += $group.Group }
 	}
-	return @($chosen | Sort-Object SlackBytes -Descending)
+	return @($chosen | Sort-Object WinBytes -Descending)
 }
 
 function Describe-Disk($d) {
@@ -570,7 +613,7 @@ function Result($d, [string]$outcome, [string]$why, [long]$after, [datetime]$t0)
 function Compact-Disk($plan, $d) {
 	$t0 = Get-Date
 	$volumes = Volumes-Of $d
-	Log "compacting $($d.File): $([math]::Round($d.FileBytes / 1GB, 2)) GB, $([math]::Round($d.SlackBytes / 1GB, 2)) GB more than its volumes use"
+	Log "compacting $($d.File): $([math]::Round($d.FileBytes / 1GB, 2)) GB, $([math]::Round($d.SlackBytes / 1GB, 2)) GB more than its volumes use, $([math]::Round($d.WinBytes / 1GB, 2)) GB of it in blocks holding no data"
 
 	# Only a volume nothing has a file open on is worked on: else the disk is left as it is. Dismounted here, it's
 	# mounted afresh at once, and ReFS gives up what it deleted lazily (a big file's space) for the trim.
@@ -884,7 +927,7 @@ function Arm-Restart($plan, $s, $worth) {
 		'<BootTrigger><Enabled>true</Enabled></BootTrigger>' 'Boot' (Sddl $plan 'FR') 'PT3H'
 	Register-Task $plan.tasks.restart $xml
 	$s.armedUtc = Iso (Now)
-	$s.armedBytes = [long](($worth | Measure-Object SlackBytes -Sum).Sum)
+	$s.armedBytes = [long](($worth | Measure-Object WinBytes -Sum).Sum)
 	$s.armedFiles = @($worth | ForEach-Object { $_.File })
 	$s.tries = 0
 	$s.ranAtShutdownUtc = $null
@@ -934,7 +977,8 @@ function Do-Arm($plan) {
 	$s = Load-State
 	$repair = Repair $plan
 	if ($repair.restored.Count -or $repair.attached.Count) { Log "put back: $(@($repair.restored + $repair.attached) -join ', ')" }
-	$worth = @(Get-Worth $plan (Get-Attached))
+	$worth = @(Get-Worth $plan (Measure-Attached $plan $s))
+	Save-State $s
 	$armed = Task-Exists $plan.tasks.restart
 	if (-not $worth.Count) {
 		if ($armed) { Log 'not enough could come back any more: no longer armed'; Disarm $plan $s }
@@ -991,6 +1035,8 @@ function Do-Run($plan, [int]$step) {
 			Log "step ${step}: $($st.name)"
 			$r = Compact-Disk $plan $d
 			$s.run.disks = @(@($s.run.disks) + @($r) | Where-Object { $_ })
+			# What it can give back now, for the page: next to nothing, after a whole compaction.
+			[void](Measure-Blocks $s @(Get-Attached | Where-Object { Same $_.File $d.File }))
 			if ($r.outcome -eq 'stopped') { $s.run.outcome = 'stopped'; $s.run.why = $r.why }
 			Save-State $s
 		}
@@ -1015,7 +1061,7 @@ function Start-Run($plan, $s) {
 	else {
 		Backup-AutoAttach $plan | Out-Null
 		Repair $plan | Out-Null
-		$s.run.files = @(Get-Worth $plan (Get-Attached) | ForEach-Object { $_.File })
+		$s.run.files = @(Get-Worth $plan (Measure-Attached $plan $s) | ForEach-Object { $_.File })
 		if (-not $s.run.files.Count) { $s.run.outcome = 'skipped'; $s.run.why = 'Not enough could come back any more.'; $s.run.disarm = $true }
 	}
 	Save-State $s
@@ -1098,7 +1144,10 @@ function Finish-Run($plan, $s, $run, [bool]$disarm) {
 try {
 	Load-Native
 	if ($Mode -eq 'Measure') {
-		ConvertTo-Json -InputObject @(Get-Attached) -Depth 5
+		# Block by block too, as administrator (else each disk's Blocks stays empty).
+		$all = @(Get-Attached)
+		foreach ($d in $all) { $e = 0; try { [void][HeiVhd.Disks]::MeasureBlocks($d, [ref]$e) } catch { } }
+		ConvertTo-Json -InputObject $all -Depth 5
 		exit 0
 	}
 	$plan = Load-Plan

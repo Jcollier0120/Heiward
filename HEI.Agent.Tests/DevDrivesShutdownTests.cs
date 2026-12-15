@@ -247,10 +247,15 @@ public sealed class DevDrivesShutdownTests {
 	[Fact]
 	public void OnlyThisJob_RunsAfterSignOut_AndAnOlderOneIsOfferedIt() {
 		var plan = new DevDrivesPlan { Disks = [@"C:\Dev Data.vhdx"] };
-		Assert.Equal(3, DevDrives.JobVersion);
+		Assert.Equal(4, DevDrives.JobVersion);
 		Assert.True(Look(null).AfterSignOut);
+		Assert.True(Look(plan, installed: 4).AfterSignOut);
+		Assert.False(Look(plan, installed: 4).UpdateReady);
+		// Version 3 runs after sign-out too, but goes by its files' unused space: it's offered the one that measures.
 		Assert.True(Look(plan, installed: 3).AfterSignOut);
-		Assert.False(Look(plan, installed: 3).UpdateReady);
+		Assert.True(Look(plan, installed: 3).UpdateReady);
+		Assert.False(Look(plan, installed: 3).Measures);
+		Assert.True(Look(plan, installed: 4).Measures);
 		foreach (int? older in new int?[] { null, 1, 2 }) {
 			Assert.False(Look(plan, installed: older).AfterSignOut);
 			Assert.True(Look(plan, installed: older).UpdateReady);
@@ -292,19 +297,22 @@ public sealed class DevDrivesShutdownTests {
 	public void WhileArmed_TheCardSaysHowMuchLongerAShutdownTakes_AndAsksNoOneToWaitAtTheSignInScreen() {
 		Engine js = PageEngine();
 		js.Execute(ThePage.Function(ThePage.Asset("app.js").ReplaceLineEndings("\n"), "devDrivesMinutes"));
+		js.Execute(ThePage.Function(ThePage.Asset("app.js").ReplaceLineEndings("\n"), "devDrivesLonger"));
 		Assert.Equal("It takes about 3 minutes longer than usual, and the screen says which Dev Drive it's on and about how long that takes: don't turn off your PC then. Heiward has paused Windows' Fast Startup until then, so that start is a little slower.",
 			ArmedNote(js, afterSignOut: true, atShutdown: true, fastStartup: "paused"));
 		Assert.Equal("It takes about a minute longer than usual, and the screen says which Dev Drive it's on and about how long that takes: don't turn off your PC then.", ArmedNote(js, afterSignOut: true, atShutdown: true, fastStartup: "off", extraMinutes: 1));
+		// Before the job has measured what can come back, it can't say how long that takes.
+		Assert.StartsWith("It takes a few minutes longer than usual,", ArmedNote(js, afterSignOut: true, atShutdown: true, fastStartup: "off", extraMinutes: 0));
 		// Older jobs, until they're updated: what they do, and no one asked to wait.
 		Assert.Equal("Until you update it, it runs as Windows starts, and signing in stops it. Heiward has paused Windows' Fast Startup until then, so that start is a little slower.",
 			ArmedNote(js, afterSignOut: false, atShutdown: true, fastStartup: "paused"));
 		Assert.Equal("Until you update it, it runs only as Windows starts after a restart, and signing in stops it.", ArmedNote(js, afterSignOut: false, atShutdown: false, fastStartup: "on"));
 		string page = ThePage.Asset("app.js").ReplaceLineEndings("\n");
 		string card = ThePage.Function(page, "renderDevDrives");
-		Assert.Contains("'Next: at ' + when + ', up to ' + bytes(d.armedBytes || d.worthBytes) + '. ' + devDrivesArmedNote(d)", card);
-		// Ahead of turning it on, too: how much longer.
-		Assert.Contains("'that takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer, and while each Dev Drive is compacted and put back where it was, the screen says which one and about how long it takes. '", card);
-		Assert.Contains("'A newer job comes with this Heiward: it runs as Windows shuts down or restarts, once you\\'ve signed out, so signing in quickly can\\'t stop it. '", card);
+		Assert.Contains("'Next: at ' + when + ', ' + about + bytes(d.armedBytes || d.worthBytes) + '. ' + devDrivesArmedNote(d)", card);
+		// Ahead of turning it on, too: how much longer (a few minutes, until it has measured).
+		Assert.Contains("'wins it back at ' + when + ', once you\\'ve signed out: that takes ' + devDrivesLonger(d) + ' longer, and while each Dev Drive is compacted and put back where it was, the screen says which one and about how long it takes. '", card);
+		Assert.Contains("(d.afterSignOut ? '' : 'it runs as Windows shuts down or restarts, once you\\'ve signed out, so signing in quickly can\\'t stop it; and ')", card);
 		foreach (string words in new[] { "sign-in screen", "Wait a minute", "minute or two" })
 			Assert.DoesNotContain(words, card + ThePage.Function(page, "devDrivesArmedNote"));
 	}

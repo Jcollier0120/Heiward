@@ -489,17 +489,22 @@ devDrivesCmd.SetAction(async (r, ct) => {
 	if (look.Disks.Count == 0) Console.WriteLine("No expandable virtual disk (a Dev Drive's file) is attached on this PC.");
 	foreach (VirtualDisk d in look.Disks)
 		Console.WriteLine($"{d.Name}: its file {d.File} is {Format.Bytes(d.FileBytes)} on {d.HostRoot}, holding {Format.Bytes(d.UsedBytes)}: " +
-			$"{Format.Bytes(d.SlackBytes)} could come back.");
-	long worth = (look.Plan != null ? look.Worth : look.Offer).Sum(d => d.SlackBytes);
+			(d.WinBytes is { } win ? $"{Format.Bytes(win)} can come back (its file's blocks that hold no data), of the {Format.Bytes(d.SlackBytes)} more it holds than it uses."
+				: $"it holds {Format.Bytes(d.SlackBytes)} more than it uses."));
+	long worth = look.WorthBytes;
+	string about = look.Measures ? "about" : "up to";
+	string longer = look.ExtraMinutes is { } minutes ? $"it takes about {DevDrives.Minutes(minutes)} longer" : "it takes a few minutes longer";
 	Console.WriteLine(look.Plan == null
-		? worth > 0 ? $"The job is off: turned on, it would win back up to {Format.Bytes(worth)} at the next restart or shutdown, which would take about {DevDrives.Minutes(look.ExtraMinutes)} longer (hei devdrives --on)." : "The job is off, and there's not enough to win back to be worth it."
-		: look.Armed ? $"The job is on, and wins back up to {Format.Bytes(look.State?.ArmedBytes ?? worth)} at the next restart{(look.AtShutdown ? " or shutdown" : "")}" +
-			(look.AfterSignOut ? $", once you've signed out: it takes about {DevDrives.Minutes(look.ExtraMinutes)} longer, and the screen says which Dev Drive it's on and about how long that takes." : ". Until you update it, it runs as Windows starts, and signing in stops it.") +
+		? worth > 0 ? $"The job is off. Turned on (hei devdrives --on), it measures how much of those {Format.Bytes(worth)} can really come back (a drive's data is spread through its file, so often far less), and wins that back at a restart or shutdown when it's worth it." : "The job is off, and there's not enough to win back to be worth it."
+		: look.Armed ? $"The job is on, and wins back {about} {Format.Bytes(look.State?.ArmedBytes ?? worth)} at the next restart{(look.AtShutdown ? " or shutdown" : "")}" +
+			(look.AfterSignOut ? $", once you've signed out: {longer}, and the screen says which Dev Drive it's on and about how long that takes." : ". Until you update it, it runs as Windows starts, and signing in stops it.") +
 			(look.FastStartupPaused ? " Fast Startup is paused until then." : "")
 		: look.WaitsUntilUtc is { } until ? $"The job is on; it ran lately, and waits until {until.ToLocalTime():g}."
-		: worth > 0 ? $"The job is on: it arms the next restart{(look.AtShutdown ? " or shutdown" : "")} within the hour ({Format.Bytes(worth)} could come back)."
+		: worth > 0 ? $"The job is on: it arms the next restart{(look.AtShutdown ? " or shutdown" : "")} within the hour ({about} {Format.Bytes(worth)} can come back)."
+		: look.Unmeasured ? "The job is on, and measures within the hour how much can come back."
 		: "The job is on, and there's not enough to win back now.");
-	if (look.UpdateReady) Console.WriteLine("A newer job comes with this Heiward: it runs as Windows shuts down or restarts, once you've signed out, so signing in quickly can't stop it (hei devdrives --update).");
+	if (look.UpdateReady) Console.WriteLine("A newer job comes with this Heiward: " + (look.AfterSignOut ? "" : "it runs as Windows shuts down or restarts, once you've signed out, so signing in quickly can't stop it; and ") +
+		"it measures how much can really come back, and goes by that (hei devdrives --update).");
 	if (look.LastRun is { } last)
 		Console.WriteLine($"Last run {last.EndedUtc?.ToLocalTime():g}: {last.Outcome}, {Format.Bytes(last.WonBytes)} won back in {last.Seconds:0.#} s{(last.Why.Length > 0 ? " (" + last.Why + ")" : "")}.");
 	return 0;
