@@ -80,8 +80,9 @@ param(
 $ErrorActionPreference = 'Stop'
 # This job's version. Heiward reads it here and in the copy it carries, and offers to update an older job on this PC
 # (2: a shutdown starts it too; 3: it runs as Windows shuts down or restarts, once everyone has signed out; 4: it goes by
-# what can really come back, its files' blocks that hold no data, and notes that for the page).
-$JobVersion = 4
+# what can really come back, its files' blocks that hold no data, and notes that for the page; 5: each step measures its
+# disk before it compacts it, so its trim takes those blocks: 4's steps didn't, and fell back to the file system's trim).
+$JobVersion = 5
 $AutoAttach = 'HKLM:\SYSTEM\CurrentControlSet\Control\AutoAttachVirtualDisks'
 # The services Windows waits for as it shuts down, a step each: this and the step's number (HeiwardDevDrives1, 2, ...),
 # all the program built into this folder at setup (service.cs).
@@ -589,9 +590,18 @@ function Repair($plan) {
 # written, so nothing else can have it; the blocks it covers whole are trimmed through the volume, block by block.
 # ReFS's own trims, of that file (FSCTL_FILE_LEVEL_TRIM) or Windows' retrim, come in pieces a virtual disk can't let
 # go of whole blocks for: on this PC's first run they freed 8 of 26 GB, on a scratch Dev Drive 2 of 29 blocks and
-# none. They're the fallback, for a disk whose blocks weren't measured (or whose volume's map isn't laid out as it).
+# none. They're the fallback, for a disk whose blocks can't be measured (or whose volume's map isn't laid out as it).
+# A disk that comes here unmeasured is measured now (its volumes aren't locked: ReFS won't give a locked one's map), and
+# a fallback always says why: on 1.12.6's first run, its disks came unmeasured, and won 0.53 of 28 GB without a word.
 function Trim-Free($d) {
+	if (-not $d.Blocks) {
+		$e = 0
+		$ok = $false
+		try { $ok = [HeiVhd.Disks]::MeasureBlocks($d, [ref]$e) } catch { $e = -1 }
+		Log "$($d.File) came to its trim unmeasured: $(if ($ok) { "measured now, $([math]::Round($d.WinBytes / 1GB, 2)) GB in blocks holding no data" } else { "couldn't measure it ($(if ($e -eq -1) { 'an answer that didn''t add up' } else { [HeiVhd.VirtualDiskFile]::Message($e) }))" })"
+	}
 	$block = if ($d.Blocks -and $d.Blocks.Mapped) { [long]$d.Blocks.BlockBytes } else { 0L }
+	if ($block -le 0) { Log "$($d.File): $(if (-not $d.Blocks) { 'its blocks weren''t measured' } elseif ($d.Blocks.HeldBlocks -lt 0) { 'its disk didn''t say which blocks its file holds' } else { 'its volume''s map isn''t laid out as its disk' }), so the file system trims it, not whole blocks" }
 	foreach ($v in $d.Volumes) {
 		$f = [HeiVhd.Native]::Flush($v.Guid)
 		if ($f -ne 0) { Log "flushing $($v.Guid): $([HeiVhd.VirtualDiskFile]::Message($f))" }
@@ -1042,7 +1052,8 @@ function Do-Run($plan, [int]$step) {
 		Save-State $s
 	}
 	else {
-		$d = @(Get-Attached | Where-Object { Same $_.File $st.file }) | Select-Object -First 1
+		# Measured afresh (Measure-Blocks): its trim takes the blocks it found, and only those come back.
+		$d = @(Measure-Blocks $s @(Get-Attached | Where-Object { Same $_.File $st.file })) | Select-Object -First 1
 		if (-not $d) { Log "step ${step}: $($st.file) isn't attached" }
 		else {
 			Log "step ${step}: $($st.name)"
