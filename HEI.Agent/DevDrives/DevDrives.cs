@@ -27,12 +27,19 @@ namespace HEI.Agent {
 	/// <summary>An expandable virtual disk attached on this PC (a Dev Drive's file, mostly), as measured now.</summary>
 	/// <param name="File">Its file: "C:\Dev Data.vhdx".</param>
 	/// <param name="Letters">Where its volumes have drive letters: "E:\".</param>
-	/// <param name="SlackBytes">How much more the file holds than its volumes use: what a compaction can give back, at most.</param>
+	/// <param name="SlackBytes">How much more the file holds than its volumes use: what a compaction could give back, were the volumes' data packed tight. Often far more than it can: see <see cref="WinBytes"/>.</param>
 	/// <param name="GrowBytes">How much more the file can still grow, up to the disk's size.</param>
 	/// <param name="HostRoot">The drive the file is on: "C:\".</param>
 	/// <param name="BeyondHostBytes">How much more it can grow than its host drive has free: space its drive shows that isn't there.</param>
 	sealed record VirtualDisk(string File, IReadOnlyList<string> Letters, string Label, bool DevDrive, long FileBytes, long MaxBytes, long UsedBytes,
 		long SlackBytes, long GrowBytes, string HostRoot, long HostTotalBytes, long HostFreeBytes, long BeyondHostBytes) {
+		/// <summary>
+		/// What a compaction can really give back: the blocks the file holds that hold no data, as the job last measured
+		/// them (as SYSTEM: Heiward can't read a volume's map or ask the disk itself; <see cref="DevDrives.Measured"/>), which
+		/// the job trims before it compacts. Null until it has.
+		/// </summary>
+		public long? WinBytes { get; init; }
+
 		/// <summary>"E: Dev Data", "Dev Data", "E:": how the page names it.</summary>
 		public string Name => string.Join(" ", new[] { string.Join(", ", Letters.Select(l => l.TrimEnd('\\'))), Label }.Where(s => s.Length > 0)) is { Length: > 0 } n ? n : Path.GetFileNameWithoutExtension(File);
 	}
@@ -74,6 +81,24 @@ namespace HEI.Agent {
 		/// <summary>Fast Startup's value (HiberbootEnabled) before the job paused it while armed; null while it hasn't.</summary>
 		public int? FastStartupWas { get; set; }
 		public DateTime? FastStartupPausedUtc { get; set; }
+		/// <summary>What each approved disk can really give back, as the job last measured it (job version 4 on).</summary>
+		public List<DevDrivesBlocks> Blocks { get; set; } = new();
+	}
+
+	/// <summary>One disk's blocks, as the job measured them (compact.ps1's Measure-Blocks).</summary>
+	sealed class DevDrivesBlocks {
+		public string File { get; set; } = "";
+		/// <summary>The file's size then: once it's smaller (a compaction since), this is out of date.</summary>
+		public long FileBytes { get; set; }
+		public long UsedBytes { get; set; }
+		/// <summary>The blocks holding data, together.</summary>
+		public long DataBytes { get; set; }
+		/// <summary>What a compaction can give back: the file's blocks holding no data.</summary>
+		public long FreeBytes { get; set; }
+		public long BlockBytes { get; set; }
+		public DateTime? MeasuredUtc { get; set; }
+		/// <summary>The Win32 error when the volumes' maps couldn't be read; 0 when they were.</summary>
+		public int Error { get; set; }
 	}
 
 	sealed class DevDrivesRun {
@@ -150,10 +175,10 @@ namespace HEI.Agent {
 		/// <summary>A run as Windows shuts down stops compacting after this long, the drive put back first (compact.ps1's $ShutdownMinutes).</summary>
 		public const int ShutdownMinutes = 10;
 		/// <summary>
-		/// How long a disk takes, in seconds for each gigabyte its file holds, until a run on this PC measured its own
-		/// (compact.ps1's $SecondsPerGB); and never less than <see cref="LeastSeconds"/> (its $LeastSeconds).
+		/// How long a disk takes, in seconds for each gigabyte it gives back, until a run on this PC measured its own
+		/// (compact.ps1's $SecondsPerGB; its first PC took about 18); and never less than <see cref="LeastSeconds"/> (its $LeastSeconds).
 		/// </summary>
-		public const double SecondsPerGB = 2;
+		public const double SecondsPerGB = 20;
 		public const int LeastSeconds = 30;
 		/// <summary>"Get ready" asked at most this often, unless a disk needs putting back.</summary>
 		static readonly TimeSpan AskEvery = TimeSpan.FromHours(6);
@@ -188,19 +213,36 @@ namespace HEI.Agent {
 		}
 
 		/// <summary>
+		/// What each disk can really give back (<see cref="VirtualDisk.WinBytes"/>), as the job last measured it
+		/// (state.json's blocks): only while its file is no smaller than then (a compaction since makes it out of date),
+		/// and never more than its slack now.
+		/// </summary>
+		internal static IReadOnlyList<VirtualDisk> Measured(IReadOnlyList<VirtualDisk> disks, DevDrivesState? state) =>
+			state?.Blocks is not { Count: > 0 } blocks ? disks : disks.Select(d =>
+				blocks.FirstOrDefault(b => b.File.Equals(d.File, StringComparison.OrdinalIgnoreCase)) is { Error: 0, BlockBytes: > 0 } b && b.FileBytes <= d.FileBytes
+					? d with { WinBytes = Math.Min(b.FreeBytes, d.SlackBytes) } : d).ToList();
+
+		/// <summary>
+		/// What a disk counts for: what it can really give back once the job measures it (<paramref name="measured"/>:
+		/// nothing until it has); else, before the job is on, how much more its file holds than it uses, the most it could.
+		/// </summary>
+		internal static long Can(VirtualDisk d, bool measured) => measured ? d.WinBytes ?? 0 : d.SlackBytes;
+
+		/// <summary>
 		/// The disks a run would compact now, biggest first, as compact.ps1's Get-Worth chooses them: those of
 		/// <paramref name="approved"/> (all, when null) with at least <see cref="DevDrivesPlan.MinDiskBytes"/> to give back, and
 		/// only on a host drive where together they reach <see cref="DevDrivesPlan.WorthBytes"/> (less when it's low on space).
+		/// What each gives back is <see cref="Can"/>: measured, once the job measures (<paramref name="measured"/>).
 		/// </summary>
-		internal static List<VirtualDisk> Worth(IReadOnlyList<VirtualDisk> disks, DevDrivesPlan rules, IReadOnlyCollection<string>? approved = null) {
+		internal static List<VirtualDisk> Worth(IReadOnlyList<VirtualDisk> disks, DevDrivesPlan rules, IReadOnlyCollection<string>? approved = null, bool measured = false) {
 			var chosen = new List<VirtualDisk>();
-			var fit = disks.Where(d => d.SlackBytes >= rules.MinDiskBytes && (approved == null || approved.Contains(d.File, StringComparer.OrdinalIgnoreCase)));
+			var fit = disks.Where(d => Can(d, measured) >= rules.MinDiskBytes && (approved == null || approved.Contains(d.File, StringComparer.OrdinalIgnoreCase)));
 			foreach (var host in fit.GroupBy(d => d.HostRoot, StringComparer.OrdinalIgnoreCase)) {
 				VirtualDisk d0 = host.First();
 				bool low = d0.HostTotalBytes > 0 && 100.0 * d0.HostFreeBytes / d0.HostTotalBytes < rules.LowHostPercent;
-				if (host.Sum(d => d.SlackBytes) >= (low ? rules.LowHostWorthBytes : rules.WorthBytes)) chosen.AddRange(host);
+				if (host.Sum(d => Can(d, measured)) >= (low ? rules.LowHostWorthBytes : rules.WorthBytes)) chosen.AddRange(host);
 			}
-			return chosen.OrderByDescending(d => d.SlackBytes).ToList();
+			return chosen.OrderByDescending(d => Can(d, measured)).ToList();
 		}
 
 		// ---------------------------------------------------------------- the job's files
@@ -248,7 +290,7 @@ namespace HEI.Agent {
 		/// <param name="Current">The version this Heiward carries.</param>
 		/// <param name="FastStartup">Fast Startup is on now.</param>
 		internal sealed record Look(IReadOnlyList<VirtualDisk> Disks, DevDrivesPlan? Plan, DevDrivesState? State, bool Running, DevDrivesNotes Notes, DateTime NowUtc,
-			int? Installed = null, int Current = 3, bool FastStartup = false) {
+			int? Installed = null, int Current = 4, bool FastStartup = false) {
 			public DevDrivesPlan Rules => Plan ?? new DevDrivesPlan();
 			/// <summary>The job's version: the one set up here, or the one turning it on would set up.</summary>
 			int Version => Plan != null ? Installed ?? 1 : Current;
@@ -260,24 +302,40 @@ namespace HEI.Agent {
 			public bool UpdateReady => Plan != null && (Installed ?? 1) < Current;
 			/// <summary>The job paused Fast Startup while it's armed, and puts it back after.</summary>
 			public bool FastStartupPaused => State?.FastStartupWas != null;
-			/// <summary>What a run would win back now, of the disks it would compact (approved ones, once it's on).</summary>
-			public List<VirtualDisk> Worth => DevDrives.Worth(Disks, Rules, Plan?.Disks);
-			/// <summary>The same for every disk, approved or not: what the card offers.</summary>
+			/// <summary>
+			/// The job set up here measures what each disk can really give back (version 4 on): the card goes by that. An
+			/// older job, and the card before it's on, can only go by how much more the files hold than they use.
+			/// </summary>
+			public bool Measures => Plan != null && Version >= 4;
+			/// <summary>The disks a run would compact now (approved ones, once it's on), by what they can really give back once measured.</summary>
+			public List<VirtualDisk> Worth => DevDrives.Worth(Disks, Rules, Plan?.Disks, Measures);
+			/// <summary>The same for every disk, approved or not, by how much more their files hold than they use: what the card offers.</summary>
 			public List<VirtualDisk> Offer => DevDrives.Worth(Disks, Rules);
+			/// <summary>The job measures, and an approved disk attached has no measure yet (or one a compaction made out of date): "Get ready" measures it.</summary>
+			public bool Unmeasured => Measures && Disks.Any(d => d.WinBytes == null && Plan!.Disks.Contains(d.File, StringComparer.OrdinalIgnoreCase));
+			/// <summary>What the next run would win back (the job on), or the most the card's offer could (off).</summary>
+			public long WorthBytes => Plan != null ? Worth.Sum(d => Can(d, Measures)) : Offer.Sum(d => d.SlackBytes);
 			public bool Armed => State?.ArmedUtc != null;
 			public DevDrivesRun? LastRun => State?.Runs.FirstOrDefault(r => r.Outcome != "waited") ?? State?.Runs.FirstOrDefault();
 			/// <summary>The next run may be armed from then (a run went less than <see cref="DevDrivesPlan.EveryDays"/> days ago); null when now.</summary>
 			public DateTime? WaitsUntilUtc => State?.LastRunUtc is { } last && last.AddDays(Rules.EveryDays) > NowUtc ? last.AddDays(Rules.EveryDays) : null;
 			/// <summary>An approved disk isn't attached although Windows attaches it (or a run stopped mid-disk): the job puts it back.</summary>
 			public bool Missing => Plan != null && (Running || Plan.Disks.Any(f => !Disks.Any(d => d.File.Equals(f, StringComparison.OrdinalIgnoreCase)) && AutoAttached(f)));
-			/// <summary>How much longer the next shutdown or restart takes for the run, in minutes (<see cref="DevDrives.ExtraMinutes"/>).</summary>
-			public int ExtraMinutes => DevDrives.ExtraMinutes(Plan != null ? Worth : Offer, State);
+			/// <summary>
+			/// How much longer the next shutdown or restart takes for the run, in minutes (<see cref="DevDrives.ExtraMinutes"/>):
+			/// once the job measures what can come back; null before (it takes as long as what really comes back).
+			/// </summary>
+			public int? ExtraMinutes => Measures ? DevDrives.ExtraMinutes(Worth, State) : null;
 		}
 
-		/// <summary>Seconds a gigabyte of a disk's file takes, as this PC's runs measured it (compact.ps1's Get-Rate); <see cref="SecondsPerGB"/> before any did.</summary>
+		/// <summary>
+		/// Seconds for each gigabyte a disk gives back, as this PC's runs measured it (compact.ps1's Get-Rate: the disks
+		/// that gave back a gigabyte or more); <see cref="SecondsPerGB"/> before any did. A compaction moves a block from the
+		/// file's end into each block it gives back: its time goes with what it gives back, not the file's size.
+		/// </summary>
 		internal static double Rate(DevDrivesState? state) {
-			var done = (state?.Runs ?? []).SelectMany(r => r.Disks).Where(d => d.Outcome == "done" && d.Seconds > 0 && d.BeforeBytes > 0).ToList();
-			return done.Count > 0 ? done.Sum(d => d.Seconds) / (done.Sum(d => (double)d.BeforeBytes) / (1L << 30)) : SecondsPerGB;
+			var done = (state?.Runs ?? []).SelectMany(r => r.Disks).Where(d => d.Outcome == "done" && d.Seconds > 0 && d.WonBytes >= 1L << 30).ToList();
+			return done.Count > 0 ? done.Sum(d => d.Seconds) / (done.Sum(d => (double)d.WonBytes) / (1L << 30)) : SecondsPerGB;
 		}
 
 		/// <summary>
@@ -290,12 +348,15 @@ namespace HEI.Agent {
 
 		internal static int ExtraMinutes(IEnumerable<VirtualDisk> disks, DevDrivesState? state) {
 			double rate = Rate(state);
-			double seconds = disks.Sum(d => Math.Max(LeastSeconds, rate * d.FileBytes / (double)(1L << 30)));
+			double seconds = disks.Sum(d => Math.Max(LeastSeconds, rate * (d.WinBytes ?? 0) / (double)(1L << 30)));
 			return (int)Math.Clamp(Math.Ceiling(seconds / 60), 1, ShutdownMinutes + 1);
 		}
 
-		public static Look Now(DateTime? nowUtc = null) => new(Measure(), Plan(), State(), RunningFile(), DevDrivesNotes.Load(), nowUtc ?? DateTime.UtcNow,
-			InstalledJobVersion(), JobVersion, FastStartupOn());
+		public static Look Now(DateTime? nowUtc = null) {
+			DevDrivesState? state = State();
+			return new(Measured(Measure(), state), Plan(), state, RunningFile(), DevDrivesNotes.Load(), nowUtc ?? DateTime.UtcNow,
+				InstalledJobVersion(), JobVersion, FastStartupOn());
+		}
 
 		/// <summary>Windows attaches the file at boot (its AutoAttachVirtualDisks entry, readable by everyone).</summary>
 		static bool AutoAttached(string file) {
@@ -330,13 +391,17 @@ namespace HEI.Agent {
 				disks = look.Disks.Select(d => new {
 					name = d.Name, letters = d.Letters, label = d.Label, devDrive = d.DevDrive, file = paths ? d.File : null, host = d.HostRoot.Length == 3 ? d.HostRoot : null,
 					fileBytes = d.FileBytes, maxBytes = d.MaxBytes, usedBytes = d.UsedBytes, slackBytes = d.SlackBytes, growBytes = d.GrowBytes,
+					// What a compaction can really give back, as the job measured it: null until it has.
+					winBytes = d.WinBytes,
 					hostFreeBytes = d.HostFreeBytes, beyondHostBytes = d.BeyondHostBytes,
 					approved = look.Plan?.Disks.Contains(d.File, StringComparer.OrdinalIgnoreCase) ?? false,
 					chosen = worth.Contains(d),
 				}),
 				slackBytes = look.Disks.Sum(d => d.SlackBytes),
-				// What the next run could win back, or the card offers: 0 when it isn't worth a restart.
-				worthBytes = worth.Sum(d => d.SlackBytes),
+				// What the next run would win back, or the card offers: 0 when it isn't worth a restart. Measured (the
+				// disks' blocks holding no data) once the job measures; before, the most it could be.
+				worthBytes = look.WorthBytes,
+				measured = look.Measures,
 				thresholds = new { worthBytes = look.Rules.WorthBytes, lowHostWorthBytes = look.Rules.LowHostWorthBytes, lowHostPercent = look.Rules.LowHostPercent, everyDays = look.Rules.EveryDays },
 				armed = look.Armed,
 				armedBytes = look.Armed ? look.State?.ArmedBytes : null,
@@ -347,6 +412,7 @@ namespace HEI.Agent {
 				// It runs as Windows shuts down, once everyone has signed out; else as Windows starts, before anyone signs in.
 				afterSignOut = look.AfterSignOut,
 				// How much longer the next shutdown or restart takes for the run, in minutes: the card says so ahead of time.
+				// Null until the job measures what can come back.
 				extraMinutes = look.ExtraMinutes,
 				// The job set up here is older than this Heiward's: the card offers to update it.
 				update = look.UpdateReady,
@@ -368,7 +434,7 @@ namespace HEI.Agent {
 		/// <summary>/api/disk's virtualDisks: every expandable virtual disk attached, measured now (see the README).</summary>
 		internal static object Disks(Look look) => look.Disks.Select(d => new {
 			file = d.File, name = d.Name, letters = d.Letters, label = d.Label, devDrive = d.DevDrive, host = d.HostRoot,
-			fileBytes = d.FileBytes, maxBytes = d.MaxBytes, usedBytes = d.UsedBytes, slackBytes = d.SlackBytes, growBytes = d.GrowBytes,
+			fileBytes = d.FileBytes, maxBytes = d.MaxBytes, usedBytes = d.UsedBytes, slackBytes = d.SlackBytes, winBytes = d.WinBytes, growBytes = d.GrowBytes,
 			hostFreeBytes = d.HostFreeBytes, beyondHostBytes = d.BeyondHostBytes,
 		}).ToList();
 
@@ -377,7 +443,8 @@ namespace HEI.Agent {
 			DevDrivesRun? last = look.LastRun;
 			return new {
 				on = look.Plan != null,
-				worthBytes = (look.Plan != null ? look.Worth : look.Offer).Sum(d => d.SlackBytes),
+				worthBytes = look.WorthBytes,
+				measured = look.Measures,
 				armed = look.Armed,
 				armedBytes = look.Armed ? look.State?.ArmedBytes : null,
 				waitsUntilUtc = look.Plan != null && !look.Armed ? look.WaitsUntilUtc : null,
@@ -395,9 +462,9 @@ namespace HEI.Agent {
 		internal static List<string> Warnings(Look look) {
 			var warnings = new List<string>();
 			if (look.Plan == null) {
-				long offer = look.Offer.Sum(d => d.SlackBytes);
+				long offer = look.WorthBytes;
 				if (offer > 0)
-					warnings.Add($"{WarningPrefix}{Format.Bytes(offer)} could come back from {Names(look.Offer)}, whose files hold more than they use. Turn it on at the top of Heiward's page to win it back at the next restart or shutdown.");
+					warnings.Add($"{WarningPrefix}the files of {Names(look.Offer)} hold {Format.Bytes(offer)} more than they use, and some of it could come back. Turn it on at the top of Heiward's page: it measures how much can, and wins that back at a restart or shutdown when it's worth it.");
 				return warnings;
 			}
 			if (look.Missing)
@@ -442,14 +509,15 @@ namespace HEI.Agent {
 				if (standalone && offer > 0 && notes.OfferedUtc == null && !DevBuild.Current) {
 					notes.OfferedUtc = look.NowUtc;
 					notes.Save();
-					await Toast.ShowAsync($"Your Dev Drives hold {Format.Bytes(offer)} they don't use",
-						"Windows never gives it back by itself. Heiward can, at your next restart or shutdown: turn it on from the top of its page.", ReviewServer.PageUrl(cfg.Port));
+					await Toast.ShowAsync($"Your Dev Drives' files hold {Format.Bytes(offer)} more than they use",
+						"Windows never gives any of it back by itself. Turned on from the top of its page, Heiward measures how much can come back, and wins it back at a restart or shutdown.", ReviewServer.PageUrl(cfg.Port));
 				}
 				return;
 			}
 			bool due = look.Missing
 				|| (!look.Armed && look.Worth.Count > 0 && look.WaitsUntilUtc == null)
-				|| (look.Armed && look.Worth.Count == 0);
+				|| (look.Armed && look.Worth.Count == 0)
+				|| look.Unmeasured;
 			if (due && (look.Missing || notes.AskedUtc is not { } asked || look.NowUtc - asked >= AskEvery || asked > look.NowUtc)) {
 				notes.AskedUtc = look.NowUtc;
 				notes.Save();

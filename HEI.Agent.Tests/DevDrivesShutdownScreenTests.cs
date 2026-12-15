@@ -177,9 +177,10 @@ public sealed class DevDrivesShutdownScreenTests {
 		if (WindowsPowerShell() == null) return;
 		string[] said = RunSteps("""
 			$s = [pscustomobject]@{ runs = @(); run = $null; steps = $null }
+			# By what each can give back, at 20 seconds a gigabyte before any run: 7.2 GB in 144 s; 1 GB, the least, 30 s.
 			Plan-Steps $s @(
-				[pscustomobject]@{ File = 'C:\Dev Projects.vhdx'; FileBytes = 72GB; Volumes = @([pscustomobject]@{ Paths = @('D:\', 'C:\mnt\projects\'); Label = 'Dev Projects' }) },
-				[pscustomobject]@{ File = 'C:\Scratch.vhdx'; FileBytes = 2GB; Volumes = @([pscustomobject]@{ Paths = @(); Label = '' }) })
+				[pscustomobject]@{ File = 'C:\Dev Projects.vhdx'; FileBytes = 72GB; WinBytes = 7.2GB; Volumes = @([pscustomobject]@{ Paths = @('D:\', 'C:\mnt\projects\'); Label = 'Dev Projects' }) },
+				[pscustomobject]@{ File = 'C:\Scratch.vhdx'; FileBytes = 2GB; WinBytes = 1GB; Volumes = @([pscustomobject]@{ Paths = @(); Label = '' }) })
 			$s.steps | ForEach-Object { "$($_.file)|$($_.name)|$($_.seconds)" }
 			"fit=$(Step-Seconds $s.steps 0)|$(Step-Seconds $s.steps 1)"
 			# Slower than a run may take: the second step's time is what's left and a minute to put it back; the third only finishes up.
@@ -193,14 +194,16 @@ public sealed class DevDrivesShutdownScreenTests {
 	public void AsAStepEnds_TheNextOnesLineIsSetAtTheSpeedJustMeasured_OrSaysItOnlyFinishesUp() {
 		if (WindowsPowerShell() == null) return;
 		string[] said = RunSteps("""
-			function Get-Attached { @([pscustomobject]@{ File = 'C:\Dev Data.vhdx'; FileBytes = 74GB }) }
+			function Get-Attached { @([pscustomobject]@{ File = 'C:\Dev Data.vhdx'; FileBytes = 74GB; WinBytes = 12GB }) }
+			function Measure-Blocks($s, $disks) { [Console]::WriteLine("measured $(@($disks).Count)"); @($disks) }
 			function Set-StepName([int]$i, [string]$line) { "named ${i}: $line" }
 			$script:ShuttingDown = $true
 			$script:Until = (Get-Date).AddMinutes(8)
 			$s = [pscustomobject]@{ runs = @()
 				steps = @([pscustomobject]@{ file = 'C:\Dev Projects.vhdx'; name = 'D: Dev Projects'; seconds = 144 }, [pscustomobject]@{ file = 'C:\Dev Data.vhdx'; name = 'E: Dev Data'; seconds = 148 })
-				run = [pscustomobject]@{ outcome = 'done'; files = @('C:\Dev Projects.vhdx', 'C:\Dev Data.vhdx'); disks = @([pscustomobject]@{ outcome = 'done'; seconds = 216; beforeBytes = 72GB }) } }
-			# This run's first disk went at 3 seconds a gigabyte: the next one's 74 GB take about 4 minutes, not the 2 planned.
+				run = [pscustomobject]@{ outcome = 'done'; files = @('C:\Dev Projects.vhdx', 'C:\Dev Data.vhdx'); disks = @([pscustomobject]@{ outcome = 'done'; seconds = 216; beforeBytes = 72GB; wonBytes = 12GB }) } }
+			# This run's first disk went at 18 seconds a gigabyte it gave back: the next one's 12 GB, measured just now, take
+			# about 4 minutes, not the 2 planned.
 			Name-Next $s 1
 			$s.run.outcome = 'stopped'; Name-Next $s 1
 			$s.run.outcome = 'done'; $script:Until = (Get-Date).AddSeconds(-1); Name-Next $s 1
@@ -210,9 +213,11 @@ public sealed class DevDrivesShutdownScreenTests {
 			Name-Next $s 2
 			""");
 		Assert.Equal([
+			"measured 1",
 			"named 1: " + Showing + " E: Dev Data (2 of 2), about 4 minutes.",
 			"named 1: " + Showing + " E: Dev Data (2 of 2), finishing up.", // the run stopped
 			"named 1: " + Showing + " E: Dev Data (2 of 2), finishing up.", // out of time
+			"measured 1",
 			"named 1: " + Showing + " E: Dev Data (2 of 2), about 2 minutes.", // 30 seconds left, and a minute to put it back
 			"named 1: " + Showing + " E: Dev Data (2 of 2), finishing up.", // not worth compacting now
 		], said);
@@ -225,13 +230,16 @@ public sealed class DevDrivesShutdownScreenTests {
 		function Backup-AutoAttach($plan) { }
 		function Repair($plan) { [pscustomobject]@{ restored = @(); attached = @() } }
 		function Restore-AutoAttach($plan, $files) { @() }
-		$script:Disks = @([pscustomobject]@{ File = 'C:\Dev Projects.vhdx'; FileBytes = 72GB; SlackBytes = 12GB }, [pscustomobject]@{ File = 'C:\Dev Data.vhdx'; FileBytes = 74GB; SlackBytes = 43GB })
+		$script:Disks = @([pscustomobject]@{ File = 'C:\Dev Projects.vhdx'; FileBytes = 72GB; WinBytes = 12GB }, [pscustomobject]@{ File = 'C:\Dev Data.vhdx'; FileBytes = 74GB; WinBytes = 43GB })
 		$script:Worth = $script:Disks
 		function Get-Attached { $script:Disks }
+		function Measure-Blocks($s, $disks) { @($disks) }
+		function Measure-Attached($plan, $s) { Get-Attached }
 		function Get-Worth($plan, $attached) { $script:Worth }
+		# Each gives back what it could, at 6 seconds a gigabyte.
 		function Compact-Disk($plan, $d) {
 			[Console]::WriteLine("compacted $($d.File)")
-			[pscustomobject]@{ file = $d.File; beforeBytes = [long]$d.FileBytes; afterBytes = [long]($d.FileBytes - $d.SlackBytes); wonBytes = [long]$d.SlackBytes; seconds = [double]($d.FileBytes / 1GB); outcome = 'done'; why = '' }
+			[pscustomobject]@{ file = $d.File; beforeBytes = [long]$d.FileBytes; afterBytes = [long]($d.FileBytes - $d.WinBytes); wonBytes = [long]$d.WinBytes; seconds = [double](6 * $d.WinBytes / 1GB); outcome = 'done'; why = '' }
 		}
 		function Set-StepName([int]$i, [string]$line) { [Console]::WriteLine("named ${i}: $line") }
 		function Disarm($plan, $s) { [Console]::WriteLine('disarmed'); $s.steps = $null; $s.run = $null; Save-State $s }
@@ -266,7 +274,7 @@ public sealed class DevDrivesShutdownScreenTests {
 		Assert.Equal([
 			"-- two drives",
 			@"compacted C:\Dev Data.vhdx",
-			line("D: Dev Projects", "about 2 minutes"), // 74 GB in 74 seconds: the 72 GB next take as long
+			line("D: Dev Projects", "about 2 minutes"), // 43 GB back in 258 seconds: the 12 GB next take 72
 			@"compacted C:\Dev Projects.vhdx",
 			"disarmed",
 			"runs=1 at=shutdown outcome=done won=55 disks=2 tries=0 ran=False run=False",
@@ -329,55 +337,67 @@ public sealed class DevDrivesShutdownScreenTests {
 	[Fact]
 	public void TheScriptAndHeiward_EstimateADiskAlike_FromTheRunsMeasuredHere() {
 		if (WindowsPowerShell() == null) return;
-		// No run yet: the default rate. Two done disks: their seconds over their gigabytes. Others don't count.
+		// No run yet: the default rate. Done disks that gave back a gigabyte or more: their seconds over the gigabytes they
+		// gave back (not their files': this PC's first run took 148 s for 8 GB of a 74 GB file, 29 s for 1.72 GB of 72).
+		// Others don't count. A disk takes as long as what it can give back (WinBytes), 30 seconds at least.
 		string[] said = RunSteps("""
 			$s = [pscustomobject]@{ runs = @() }
 			"none=$(Get-Rate $s)"
 			$s = [pscustomobject]@{ runs = @(
-				[pscustomobject]@{ disks = @([pscustomobject]@{ outcome = 'done'; seconds = 90; beforeBytes = 60GB }, [pscustomobject]@{ outcome = 'failed'; seconds = 500; beforeBytes = 10GB }) },
-				[pscustomobject]@{ disks = @([pscustomobject]@{ outcome = 'done'; seconds = 30; beforeBytes = 20GB }) }) }
+				[pscustomobject]@{ disks = @([pscustomobject]@{ outcome = 'done'; seconds = 90; beforeBytes = 60GB; wonBytes = 6GB }, [pscustomobject]@{ outcome = 'failed'; seconds = 500; beforeBytes = 10GB; wonBytes = 0 }) },
+				[pscustomobject]@{ disks = @([pscustomobject]@{ outcome = 'done'; seconds = 30; beforeBytes = 20GB; wonBytes = 2GB }, [pscustomobject]@{ outcome = 'done'; seconds = 40; beforeBytes = 70GB; wonBytes = 0.5GB }) }) }
 			"measured=$(Get-Rate $s)"
-			"small=$(Estimate-Seconds ([pscustomobject]@{ FileBytes = 2GB }) 1.5)"
-			"big=$(Estimate-Seconds ([pscustomobject]@{ FileBytes = 72GB }) 1.5)"
+			"small=$(Estimate-Seconds ([pscustomobject]@{ FileBytes = 72GB; WinBytes = 1GB }) 15)"
+			"big=$(Estimate-Seconds ([pscustomobject]@{ FileBytes = 74GB; WinBytes = 8GB }) 15)"
+			"unmeasured=$(Estimate-Seconds ([pscustomobject]@{ FileBytes = 74GB; WinBytes = 0 }) 15)"
 			# The run working now counts too.
-			$s = [pscustomobject]@{ runs = @(); run = [pscustomobject]@{ disks = @([pscustomobject]@{ outcome = 'done'; seconds = 216; beforeBytes = 72GB }) } }
+			$s = [pscustomobject]@{ runs = @(); run = [pscustomobject]@{ disks = @([pscustomobject]@{ outcome = 'done'; seconds = 148; beforeBytes = 74GB; wonBytes = 8GB }) } }
 			"running=$(Get-Rate $s)"
 			""");
-		Assert.Equal(["none=2", "measured=1.5", "small=30", "big=108", "running=3"], said);
+		Assert.Equal(["none=20", "measured=15", "small=30", "big=120", "unmeasured=30", "running=18.5"], said);
 		var state = new DevDrivesState {
 			Runs = [
-				new DevDrivesRun { Disks = [new DevDrivesDiskRun { Outcome = "done", Seconds = 90, BeforeBytes = 60 * GB }, new DevDrivesDiskRun { Outcome = "failed", Seconds = 500, BeforeBytes = 10 * GB }] },
-				new DevDrivesRun { Disks = [new DevDrivesDiskRun { Outcome = "done", Seconds = 30, BeforeBytes = 20 * GB }] },
+				new DevDrivesRun { Disks = [new DevDrivesDiskRun { Outcome = "done", Seconds = 90, BeforeBytes = 60 * GB, WonBytes = 6 * GB }, new DevDrivesDiskRun { Outcome = "failed", Seconds = 500, BeforeBytes = 10 * GB }] },
+				new DevDrivesRun { Disks = [new DevDrivesDiskRun { Outcome = "done", Seconds = 30, BeforeBytes = 20 * GB, WonBytes = 2 * GB }, new DevDrivesDiskRun { Outcome = "done", Seconds = 40, BeforeBytes = 70 * GB, WonBytes = GB / 2 }] },
 			],
 		};
 		Assert.Equal(DevDrives.SecondsPerGB, DevDrives.Rate(null));
-		Assert.Equal(1.5, DevDrives.Rate(state), 6);
+		Assert.Equal(15, DevDrives.Rate(state), 6);
 	}
 
-	static VirtualDisk Disk(string file, string letter, long fileGb, long usedGb) =>
-		new(file, [letter], "Dev", true, fileGb * GB, 150 * GB, usedGb * GB, (fileGb - usedGb) * GB, (150 - fileGb) * GB, @"C:\", 474 * GB, 39 * GB, 0);
+	static VirtualDisk Disk(string file, string letter, long fileGb, long usedGb, double? winGb = null) =>
+		new(file, [letter], "Dev", true, fileGb * GB, 150 * GB, usedGb * GB, (fileGb - usedGb) * GB, (150 - fileGb) * GB, @"C:\", 474 * GB, 39 * GB, 0) {
+			WinBytes = winGb is { } w ? (long)(w * GB) : null,
+		};
 
 	[Fact]
-	public void TheCard_SaysHowMuchLongerTheNextShutdownTakes_NeverMoreThanARunMayTake() {
-		// This PC's two Dev Drives (2026-12-14): files of 74 and 72 GB. Before any run, 2 s a gigabyte: about 5 minutes.
-		VirtualDisk data = Disk(@"C:\Dev Data.vhdx", @"E:\", 74, 31), projects = Disk(@"C:\Dev Projects.vhdx", @"D:\", 72, 60);
-		Assert.Equal(5, DevDrives.ExtraMinutes([data, projects], null));
+	public void TheCard_SaysHowMuchLongerTheNextShutdownTakes_ByWhatCanComeBack_NeverMoreThanARunMayTake() {
+		// This PC's two Dev Drives (2026-12-15): files of 74 and 72 GB, 39 and 11 GB more than they use, of which 8 and 2
+		// GB can come back. Before any run, 20 s a gigabyte: 160 + 40 s, about 4 minutes (not the 5 its files' sizes said).
+		VirtualDisk data = Disk(@"C:\Dev Data.vhdx", @"E:\", 74, 35, 8), projects = Disk(@"C:\Dev Projects.vhdx", @"D:\", 72, 61, 2);
+		Assert.Equal(4, DevDrives.ExtraMinutes([data, projects], null));
 		// Measured faster here: less.
-		var fast = new DevDrivesState { Runs = [new DevDrivesRun { Disks = [new DevDrivesDiskRun { Outcome = "done", Seconds = 73, BeforeBytes = 146 * GB }] }] };
-		Assert.Equal(2, DevDrives.ExtraMinutes([data, projects], fast)); // half a second a gigabyte: 37 + 36 s
-		// A small disk takes 30 seconds at least.
-		Assert.Equal(1, DevDrives.ExtraMinutes([Disk(@"C:\Small.vhdx", @"F:\", 3, 1)], fast));
+		var fast = new DevDrivesState { Runs = [new DevDrivesRun { Disks = [new DevDrivesDiskRun { Outcome = "done", Seconds = 50, BeforeBytes = 146 * GB, WonBytes = 10 * GB }] }] };
+		Assert.Equal(2, DevDrives.ExtraMinutes([data, projects], fast)); // 5 seconds a gigabyte: 40 s, and 30 s at least
+		// A disk with little to give back, or not measured, takes 30 seconds at least.
+		Assert.Equal(1, DevDrives.ExtraMinutes([Disk(@"C:\Small.vhdx", @"F:\", 3, 1, 1)], fast));
+		Assert.Equal(1, DevDrives.ExtraMinutes([Disk(@"C:\Unmeasured.vhdx", @"F:\", 70, 10)], null));
 		// Far slower: no more than the run may compact, and a minute to put the drive back.
-		var slow = new DevDrivesState { Runs = [new DevDrivesRun { Disks = [new DevDrivesDiskRun { Outcome = "done", Seconds = 3600, BeforeBytes = 10 * GB }] }] };
+		var slow = new DevDrivesState { Runs = [new DevDrivesRun { Disks = [new DevDrivesDiskRun { Outcome = "done", Seconds = 3600, BeforeBytes = 10 * GB, WonBytes = 2 * GB }] }] };
 		Assert.Equal(DevDrives.ShutdownMinutes + 1, DevDrives.ExtraMinutes([data, projects], slow));
 		Assert.Equal(1, DevDrives.ExtraMinutes([], null));
 		Assert.Equal("a minute", DevDrives.Minutes(1));
 		Assert.Equal("5 minutes", DevDrives.Minutes(5));
 
-		// The page has it, on and off.
-		var look = new DevDrives.Look([data, projects], null, null, false, new DevDrivesNotes(), Now, null, DevDrives.JobVersion, true);
-		JsonElement view = JsonSerializer.SerializeToElement(DevDrives.View(look, paths: false, manor: false, pending: null));
-		Assert.Equal(5, view.GetProperty("extraMinutes").GetInt32());
+		// The page has it once the job measures (it's on, this job); before (off, or an older job), it can't know.
+		var plan = new DevDrivesPlan { Disks = [data.File, projects.File] };
+		JsonElement View(DevDrivesPlan? p, int? installed) => JsonSerializer.SerializeToElement(DevDrives.View(
+			new DevDrives.Look([data, projects], p, null, false, new DevDrivesNotes(), Now, installed, DevDrives.JobVersion, true), paths: false, manor: false, pending: null));
+		Assert.Equal(4, View(plan, DevDrives.JobVersion).GetProperty("extraMinutes").GetInt32());
+		Assert.True(View(plan, DevDrives.JobVersion).GetProperty("measured").GetBoolean());
+		Assert.Equal(JsonValueKind.Null, View(null, null).GetProperty("extraMinutes").ValueKind);
+		Assert.False(View(null, null).GetProperty("measured").GetBoolean());
+		Assert.Equal(JsonValueKind.Null, View(plan, 3).GetProperty("extraMinutes").ValueKind);
 	}
 
 	[Fact]
@@ -400,6 +420,18 @@ public sealed class DevDrivesShutdownScreenTests {
 		Assert.Contains("int.TryParse(args[0], NumberStyles.None, CultureInfo.InvariantCulture, out n) && n >= 1) step = n;", service);
 		Assert.Contains("\" -Mode Shutdown -Step \" + step.ToString(CultureInfo.InvariantCulture)", service);
 		Assert.Contains("'Shutdown' { Do-Run $plan $Step }", script);
+	}
+
+	[Fact]
+	public void TheTrim_TakesWholeBlocks_OnlyWhereTheCountIsLaidOutAsTheDisk_ElseTheFileSystemsTrim() {
+		// ReFS's own trims made a Dev Drive's file let go of 2 of 29 free blocks (2026-12-15): the job trims them itself.
+		string script = Script;
+		int start = script.IndexOf("\nfunction Trim-Free", StringComparison.Ordinal);
+		string trim = script[start..script.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+		Assert.Contains("$block = if ($d.Blocks -and $d.Blocks.Mapped) { [long]$d.Blocks.BlockBytes } else { 0L }", trim);
+		Assert.Contains("[HeiVhd.Native]::TrimFreeSpace($v.Guid, $KeepFreeBytes, $block, [ref]$blocks, [ref]$e)", trim);
+		Assert.Contains("the file system's trim instead", trim);
+		Assert.Contains("heldBlocks = [long]$b.HeldBlocks; mapped = [bool]$b.Mapped", script);
 	}
 
 	[Fact]

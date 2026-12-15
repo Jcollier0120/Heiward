@@ -1365,9 +1365,16 @@ function renderDevDrives(d) {
     const li = el('li');
     if (disk.file) li.title = disk.file;
     const host = disk.host ? disk.host.replace(/\\$/, '') : 'its drive';
+    // What can really come back once the job has measured it (winBytes): the file's blocks that hold no data. Before,
+    // only how much more the file holds than the drive uses, which is often far more than can come back.
+    const win = disk.winBytes;
+    const spread = win != null ? disk.slackBytes - win : 0;
     li.append(el('b', null, disk.name + ': '),
-      disk.slackBytes >= 2 ** 30 ? el('span', 'good-text', bytes(disk.slackBytes) + ' could come back.') : el('span', 'muted', 'nothing much to win back.'),
+      win != null
+        ? win >= 2 ** 30 ? el('span', 'good-text', bytes(win) + ' can come back.') : el('span', 'muted', 'nothing much can come back now.')
+        : disk.slackBytes >= 2 ** 30 ? el('span', null, 'its file holds ' + bytes(disk.slackBytes) + ' more than it uses.') : el('span', 'muted', 'nothing much to win back.'),
       el('span', 'muted', ' It uses ' + bytes(disk.usedBytes) + ' of its ' + bytes(disk.fileBytes) + ' file (on ' + host + ').' +
+        (spread >= 2 ** 30 ? ' The other ' + bytes(spread) + ' it doesn\'t use is spread among blocks that hold data too, so it can\'t come back.' : '') +
         (d.on && !disk.approved ? ' Not one Heiward compacts.' : '')));
     list.append(li);
   }
@@ -1391,26 +1398,29 @@ function renderDevDrives(d) {
   } else if (!d.on) {
     if (d.worthBytes > 0) {
       const card = el('div', 'devdrives-card');
-      card.append(el('div', 'devdrives-offer', 'Win back up to ' + bytes(d.worthBytes) + ' from your Dev Drives at ' + when));
-      card.append(el('p', 'small', 'Windows never gives this space back by itself. Once you turn this on, Heiward does it at ' + when + ', once you\'ve signed out: ' +
-        'that takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer, and while each Dev Drive is compacted and put back where it was, the screen says which one and about how long it takes. ' +
-        'It does it again whenever ' + bytes(d.thresholds.worthBytes) +
-        ' or more could come back (at most every ' + d.thresholds.everyDays + ' days). ' +
+      card.append(el('div', 'devdrives-offer', 'Win back space from your Dev Drives at ' + when));
+      card.append(el('p', 'small', 'Their files hold ' + bytes(d.worthBytes) + ' more than the drives use, and Windows never gives any of it back by itself. ' +
+        'Only the parts of a file that hold no data at all can come back, and a drive spreads its data through its file, so often far less can. ' +
+        'Once you turn this on, Heiward measures how much, and whenever ' + bytes(d.thresholds.worthBytes) + ' or more can come back (at most every ' + d.thresholds.everyDays + ' days), ' +
+        'wins it back at ' + when + ', once you\'ve signed out: that takes ' + devDrivesLonger(d) + ' longer, and while each Dev Drive is compacted and put back where it was, the screen says which one and about how long it takes. ' +
         (!d.atShutdown ? 'Use Restart, not Shut down. ' : d.fastStartup === 'on' ? 'Until then Heiward pauses Windows\' Fast Startup, so that one start is a little slower; it\'s back on after. ' : '') + told));
       const row = el('div', 'devdrives-actions');
       row.append(turn({ on: true }, 'Turn on', 'btn'), el('span', 'muted small', 'Windows asks once for permission.'));
       card.append(row);
       parts.push(card);
     } else {
-      parts.push(el('p', 'muted small', 'Not enough to win back to be worth a restart: Heiward offers it once ' + bytes(d.thresholds.worthBytes) + ' could come back.'));
+      parts.push(el('p', 'muted small', 'Not enough to win back to be worth a restart: Heiward offers it once the files hold ' + bytes(d.thresholds.worthBytes) + ' more than the drives use.'));
     }
   } else {
     const st = el('ul', 'glance-list');
+    // Measured (the job set up here measures what can come back): about that much; an older job's, at most that much.
+    const about = d.measured ? 'about ' : 'up to ';
     if (d.running) st.append(el('li', null, 'Working on your Dev Drives now, or putting one back.'));
-    else if (d.armed) st.append(el('li', null, 'Next: at ' + when + ', up to ' + bytes(d.armedBytes || d.worthBytes) + '. ' + devDrivesArmedNote(d)));
+    else if (d.armed) st.append(el('li', null, 'Next: at ' + when + ', ' + about + bytes(d.armedBytes || d.worthBytes) + '. ' + devDrivesArmedNote(d)));
     else if (d.waitsUntilUtc) st.append(el('li', 'muted', 'Next: from ' + shortDate(d.waitsUntilUtc) + ', when enough can come back.'));
-    else if (d.worthBytes > 0) st.append(el('li', null, 'Next: at a restart' + (d.atShutdown ? ' or shutdown' : '') + ' soon. Heiward gets it ready within the hour (up to ' + bytes(d.worthBytes) + ').'));
-    else st.append(el('li', 'muted', 'Next: once ' + bytes(d.thresholds.worthBytes) + ' or more could come back. Heiward looks every day.'));
+    else if (d.worthBytes > 0) st.append(el('li', null, 'Next: at a restart' + (d.atShutdown ? ' or shutdown' : '') + ' soon. Heiward gets it ready within the hour (' + about + bytes(d.worthBytes) + ').'));
+    else if (d.measured && d.disks.some((x) => x.approved && x.winBytes == null)) st.append(el('li', 'muted', 'Next: Heiward measures within the hour how much can come back.'));
+    else st.append(el('li', 'muted', 'Next: once ' + bytes(d.thresholds.worthBytes) + ' or more can come back. Heiward looks every day.'));
     const r = d.lastRun;
     if (r && r.endedUtc) {
       const when = 'Last time (' + shortDate(r.endedUtc) + '): ';
@@ -1422,7 +1432,9 @@ function renderDevDrives(d) {
     if (d.wonBytes > (r ? r.wonBytes : 0)) st.append(el('li', 'muted', bytes(d.wonBytes) + ' won back so far.'));
     // An older job, set up by an older Heiward: only an administrator can put this one's in its place.
     if (d.update && !d.running) {
-      const li = el('li', null, 'A newer job comes with this Heiward: it runs as Windows shuts down or restarts, once you\'ve signed out, so signing in quickly can\'t stop it. ');
+      const li = el('li', null, 'A newer job comes with this Heiward: ' +
+        (d.afterSignOut ? '' : 'it runs as Windows shuts down or restarts, once you\'ve signed out, so signing in quickly can\'t stop it; and ') +
+        'it measures how much can really come back, and goes by that. ');
       li.append(turn({ on: true, update: true }, 'Update it', 'link'), el('span', 'muted', ' Windows asks once for permission.'));
       st.append(li);
     }
@@ -1443,7 +1455,7 @@ function renderDevDrives(d) {
  */
 function devDrivesArmedNote(d) {
   const paused = d.fastStartup === 'paused' ? ' Heiward has paused Windows\' Fast Startup until then, so that start is a little slower.' : '';
-  if (d.afterSignOut) return 'It takes about ' + devDrivesMinutes(d.extraMinutes) + ' longer than usual, and the screen says which Dev Drive it\'s on and about how long that takes: don\'t turn off your PC then.' + paused;
+  if (d.afterSignOut) return 'It takes ' + devDrivesLonger(d) + ' longer than usual, and the screen says which Dev Drive it\'s on and about how long that takes: don\'t turn off your PC then.' + paused;
   if (!d.atShutdown) return 'Until you update it, it runs only as Windows starts after a restart, and signing in stops it.';
   return 'Until you update it, it runs as Windows starts, and signing in stops it.' + paused;
 }
@@ -1454,12 +1466,23 @@ function devDrivesMinutes(n) {
   return m === 1 ? 'a minute' : m + ' minutes';
 }
 
+/**
+ * "about 4 minutes": how much longer a shutdown or restart takes for a run, from what can come back once the job has
+ * measured it (extraMinutes); "a few minutes" before (it takes as long as what really comes back).
+ */
+function devDrivesLonger(d) {
+  return d.extraMinutes ? 'about ' + devDrivesMinutes(d.extraMinutes) : 'a few minutes';
+}
+
 /** When the job runs: at the next restart or shutdown; at the next restart only, for an older job that pauses no Fast Startup. */
 function devDrivesWhen(d) {
   return d && d.atShutdown === false ? 'the next restart' : 'the next restart or shutdown';
 }
 
-/** What the Dev Drives card offers to win back: while the job is off and enough could come back, else 0 (and on a PC without Dev Drives). */
+/**
+ * What the Dev Drives card offers: while the job is off, how much more the files hold than the drives use, when that's
+ * enough (some of it could come back: the job measures how much once it's on); else 0 (and on a PC without Dev Drives).
+ */
 function devDrivesOffer(d) {
   return d && !d.on && !d.pending && d.worthBytes > 0 ? d.worthBytes : 0;
 }
@@ -1471,10 +1494,11 @@ function devDrivesOffer(d) {
  */
 function devDrivesTile(d) {
   const offer = devDrivesOffer(d);
-  if (offer) return { value: bytes(offer), note: 'could come back at a restart or shutdown', act: 'Turn it on', tone: 'offer' };
+  // Off, the files' unused space is all Heiward can know (some of it can come back); once it measures, what can.
+  if (offer) return { value: bytes(offer), note: 'that your Dev Drives\' files don\'t use: some of it could come back', act: 'Turn it on', tone: 'offer' };
   if (!d) return null;
   if (d.pending === 'on' && d.worthBytes > 0) return { value: bytes(d.worthBytes), note: 'Turning it on: Windows asks for your permission first.', tone: 'offer' };
-  if (d.on && d.pending !== 'off' && d.armed && !d.running) return { value: 'Up to ' + bytes(d.armedBytes || d.worthBytes), note: 'comes back at ' + devDrivesWhen(d) + '.' + (d.atShutdown === false ? ' Use Restart, not Shut down.' : '') };
+  if (d.on && d.pending !== 'off' && d.armed && !d.running) return { value: (d.measured ? 'About ' : 'Up to ') + bytes(d.armedBytes || d.worthBytes), note: 'comes back at ' + devDrivesWhen(d) + '.' + (d.atShutdown === false ? ' Use Restart, not Shut down.' : '') };
   return null;
 }
 
@@ -1505,7 +1529,7 @@ function devDrivesPointer(d) {
   const line = el('div', 'devdrives-pointer');
   const show = el('button', 'link', 'Show me');
   show.addEventListener('click', openDevDrives);
-  line.append(el('span', null, 'Dev Drives: ' + bytes(offer) + ' could come back at a restart or shutdown, once you turn it on. Its switch is on the Drives tab.'), show);
+  line.append(el('span', null, 'Dev Drives: their files hold ' + bytes(offer) + ' they don\'t use, and some of it could come back at a restart or shutdown, once you turn it on. Its switch is on the Drives tab.'), show);
   return line;
 }
 

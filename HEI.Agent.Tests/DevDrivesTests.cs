@@ -55,6 +55,117 @@ public sealed class DevDrivesTests {
 	}
 
 	[Fact]
+	public void OnceTheJobMeasures_ItGoesByWhatCanReallyComeBack_NotTheFilesUnusedSpace() {
+		// This PC (2026-12-15): E: 39 GB and D: 11 GB more than they used, of which 8 and 1.7 GB came back: data in most blocks.
+		var data = Disk(@"C:\Dev Data.vhdx", @"E:\", 74, 35) with { WinBytes = 8 * GB };
+		var projects = Disk(@"C:\Dev Projects.vhdx", @"D:\", 72, 61) with { WinBytes = 17 * GB / 10 };
+		var plan = new DevDrivesPlan { Disks = [data.File, projects.File] };
+		// Off: the offer can only go by the files' unused space, the most that could come back.
+		Assert.Equal(50 * GB, Look([data, projects]).WorthBytes);
+		// On, with the job that measures: 9.7 GB, under the 10 GB bar: not worth a restart.
+		var on = new DevDrives.Look([data, projects], plan, null, false, new DevDrivesNotes(), Now, DevDrives.JobVersion, DevDrives.JobVersion);
+		Assert.True(on.Measures);
+		Assert.Empty(on.Worth);
+		Assert.Equal(0, on.WorthBytes);
+		// More can come back on E: now: E: alone is worth it (D: has more than a gigabyte too, so it comes along).
+		var more = new DevDrives.Look([data with { WinBytes = 9 * GB }, projects], plan, null, false, new DevDrivesNotes(), Now, DevDrives.JobVersion, DevDrives.JobVersion);
+		Assert.Equal([data.File, projects.File], more.Worth.Select(d => d.File));
+		Assert.Equal(9 * GB + 17 * GB / 10, more.WorthBytes);
+		JsonElement view = JsonSerializer.SerializeToElement(DevDrives.View(more, paths: false, manor: false, pending: null));
+		Assert.True(view.GetProperty("measured").GetBoolean());
+		Assert.Equal(9 * GB, view.GetProperty("disks")[0].GetProperty("winBytes").GetInt64());
+		Assert.Equal(39 * GB, view.GetProperty("disks")[0].GetProperty("slackBytes").GetInt64());
+		// A disk the job hasn't measured counts for nothing: the job asks "Get ready" to measure it.
+		var unmeasured = new DevDrives.Look([data with { WinBytes = null }, projects], plan, null, false, new DevDrivesNotes(), Now, DevDrives.JobVersion, DevDrives.JobVersion);
+		Assert.True(unmeasured.Unmeasured);
+		Assert.Empty(unmeasured.Worth);
+		Assert.False(more.Unmeasured);
+		// An older job goes by the files' unused space, as it does itself.
+		var older = new DevDrives.Look([data, projects], plan, null, false, new DevDrivesNotes(), Now, 3, DevDrives.JobVersion);
+		Assert.False(older.Measures);
+		Assert.Equal(50 * GB, older.WorthBytes);
+	}
+
+	[Fact]
+	public void WhatTheJobMeasured_IsWhatCanComeBack_WhileItsFileIsNoSmallerThanThen() {
+		var data = Disk(@"C:\Dev Data.vhdx", @"E:\", 71, 35);
+		DevDrivesBlocks Measure(long fileGb, long freeGb, int error = 0) =>
+			new() { File = @"c:\dev data.vhdx", FileBytes = fileGb * GB, FreeBytes = freeGb * GB, BlockBytes = 32L << 20, Error = error };
+		VirtualDisk Win(params DevDrivesBlocks[] blocks) => DevDrives.Measured([data], new DevDrivesState { Blocks = [.. blocks] })[0];
+		Assert.Equal(5 * GB, Win(Measure(71, 5)).WinBytes);
+		// Grown since (new data in new blocks): what it measured still holds.
+		Assert.Equal(5 * GB, Win(Measure(66, 5)).WinBytes);
+		// Smaller since (compacted): out of date.
+		Assert.Null(Win(Measure(74, 8)).WinBytes);
+		// Its maps couldn't be read: nothing known.
+		Assert.Null(Win(Measure(71, 5, error: 5)).WinBytes);
+		// Never more than the file holds beyond what its drive uses now.
+		Assert.Equal(36 * GB, Win(Measure(71, 40)).WinBytes);
+		Assert.Null(DevDrives.Measured([data], null)[0].WinBytes);
+		Assert.Null(DevDrives.Measured([data], new DevDrivesState())[0].WinBytes);
+		// As compact.ps1 writes it.
+		var state = JsonSerializer.Deserialize<DevDrivesState>("""
+			{ "tries": 0, "runs": [], "blocks": [ { "file": "C:\\Dev Data.vhdx", "fileBytes": 76235669504, "usedBytes": 38031724544, "dataBytes": 66571993088,
+			  "freeBytes": 9663676416, "blockBytes": 33554432, "measuredUtc": "2026-12-15T01:00:00Z", "error": 0 } ] }
+			""", AgentConfig.Json)!;
+		Assert.Equal(9663676416, DevDrives.Measured([data], state)[0].WinBytes);
+	}
+
+	[Fact]
+	public void ABlockHoldingOneCluster_IsKept_AndOnlyWholeFreeBlocksComeBack() {
+		const long MB = 1L << 20, Block = 32 * MB, Cluster = 4096;
+		// A volume 16 MB into its disk (as Windows partitions a Dev Drive), 4 KB clusters: 8192 a block.
+		var data = new bool[8];
+		var bits = new byte[(6 * Block / Cluster) / 8];
+		void Set(long cluster) => bits[cluster / 8] |= (byte)(1 << (int)(cluster % 8));
+		Set(0);                                    // 16 MB in: block 0
+		Set(4096);                                 // 32 MB in: block 1's first cluster
+		Set(3 * 8192 + 4095);                      // 128 MB less 4 KB in: block 3's last cluster
+		Set(5 * 8192 + 100);                       // block 5
+		HeiVhd.Native.Mark(bits, 0, bits.Length * 8, Cluster, 16 * MB, Block, data);
+		Assert.Equal([true, true, false, true, false, true, false, false], data);
+		// A piece of the map further in, and its last byte past the volume's end: those bits don't count.
+		var tail = new bool[8];
+		var piece = new byte[] { 0x01, 0xFF };
+		HeiVhd.Native.Mark(piece, 2 * 8192 - 4096, 9, Cluster, 16 * MB, Block, tail);
+		Assert.Equal([false, false, true, false, false, false, false, false], tail);
+
+		// What a compaction can give back: the file's whole blocks beyond those holding data and its headers.
+		// E:'s file now, 71.27 GB: with data in 1900 of its blocks, 223 whole blocks can come back (7.0 GB).
+		var b = new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 1900, FileBytes = 71273807872, HeaderBytes = HeiVhd.Disks.VhdxHeaderBytes };
+		Assert.Equal(223 * Block, b.FreeBytes);
+		// With data in all 2124 of them, nothing (what compaction left it at, 2026-12-15).
+		Assert.Equal(0, new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 2124, FileBytes = 71273807872, HeaderBytes = HeiVhd.Disks.VhdxHeaderBytes }.FreeBytes);
+		Assert.Equal(0, new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 3000, FileBytes = 71273807872 }.FreeBytes);
+		// When the disk says which blocks its file holds: exactly those holding no data (E: after the first run, 599 of 2124).
+		var exact = new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 1545, FileBytes = 71273807872, HeaderBytes = HeiVhd.Disks.VhdxHeaderBytes, HeldBlocks = 2124, FreeBlocks = 599, DataUnheld = 20 };
+		Assert.Equal(599 * Block, exact.FreeBytes);
+		Assert.True(exact.Mapped);
+		// D:'s: 299 of 2245 blocks, but its 70.00 GB file keeps 1946 blocks: 9.19 GB can come back, not 9.34.
+		var d = new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 1980, FileBytes = 75166121984, HeldBlocks = 2245, FreeBlocks = 299, DataUnheld = 34 };
+		Assert.Equal(75166121984 - 1946 * Block, d.FreeBytes);
+		// Many blocks holding data the file doesn't hold: the volume's map isn't laid out as the disk, so no trimming through it.
+		Assert.False(new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 1545, HeldBlocks = 2124, DataUnheld = 400 }.Mapped);
+		Assert.False(new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 1545 }.Mapped);
+
+		// The blocks a file's clusters cover whole, its runs joined where they touch (ReFS splits them at its 64 MB bands).
+		var runs = new List<long[]> { new[] { 64 * MB, 96 * MB }, new[] { 16 * MB, 64 * MB }, new[] { 200 * MB, 210 * MB }, new[] { 300 * MB, 400 * MB } };
+		List<long[]> joined = HeiVhd.Native.Join(runs);
+		Assert.Equal([16 * MB, 96 * MB], joined[0]);
+		Assert.Equal(3, joined.Count);
+		// 16 MB into the disk: the volume's 16-96 MB are the disk's 32-112 MB, blocks 1 and 2; 300-400 MB, blocks 10 to 12.
+		Assert.Equal([[1L, 3L], [10L, 13L]], HeiVhd.Native.WholeBlocks(joined, 16 * MB, Block));
+
+		// A disk not measured promises nothing; measured, never more than its slack.
+		var disk = new HeiVhd.Disk { FileBytes = 74 * GB };
+		disk.Volumes.Add(new HeiVhd.Volume { TotalBytes = 75 * GB, FreeBytes = 40 * GB, Known = true });
+		Assert.Equal(39 * GB, disk.SlackBytes);
+		Assert.Equal(0, disk.WinBytes);
+		disk.Blocks = new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 2112, FileBytes = 74 * GB, HeaderBytes = HeiVhd.Disks.VhdxHeaderBytes };
+		Assert.Equal(74 * GB - 2112 * Block - Block, disk.WinBytes); // 8 MB of headers keep a block's worth back
+	}
+
+	[Fact]
 	public void OnceItsOn_OnlyTheDisksThePersonSaidYesTo_Count() {
 		var data = Disk(@"C:\Dev Data.vhdx", @"E:\", 74, 51);
 		var other = Disk(@"C:\Other.vhdx", @"O:\", 40, 10);
@@ -77,9 +188,11 @@ public sealed class DevDrivesTests {
 		var look = Look([Disk(@"C:\Dev Data.vhdx", @"E:\", 74, 51, label: "Dev Data")]);
 		string w = Assert.Single(DevDrives.Warnings(look));
 		Assert.StartsWith(DevDrives.WarningPrefix, w);
-		Assert.Contains("23 GB could come back from E: Dev Data", w);
+		// Off, Heiward can't measure what can really come back (only the job can, as SYSTEM): it promises nothing.
+		Assert.Contains("the files of E: Dev Data hold 23 GB more than they use, and some of it could come back.", w);
+		Assert.DoesNotContain("23 GB could come back", w);
 		// Where to turn it on: the tile at the top of the home page.
-		Assert.EndsWith("Turn it on at the top of Heiward's page to win it back at the next restart or shutdown.", w);
+		Assert.EndsWith("Turn it on at the top of Heiward's page: it measures how much can, and wins that back at a restart or shutdown when it's worth it.", w);
 		// Not enough: nothing to say.
 		Assert.Empty(DevDrives.Warnings(Look([Disk(@"C:\Dev Data.vhdx", @"E:\", 74, 70)])));
 		// A drive that can grow more than its host drive has free is information, never a warning.

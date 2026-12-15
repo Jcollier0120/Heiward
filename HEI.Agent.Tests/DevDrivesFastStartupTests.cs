@@ -241,7 +241,7 @@ public sealed class DevDrivesFastStartupTests {
 	public void TheWarning_AndTheCard_SayRestartOrShutdown_AndFastStartup() {
 		string w = Assert.Single(DevDrives.Warnings(Look(null)));
 		Assert.StartsWith(DevDrives.WarningPrefix, w);
-		Assert.EndsWith("to win it back at the next restart or shutdown.", w);
+		Assert.EndsWith("wins that back at a restart or shutdown when it's worth it.", w);
 		string script = ThePage.Asset("app.js").ReplaceLineEndings("\n");
 		string card = ThePage.Function(script, "renderDevDrives");
 		Assert.Contains("'Until then Heiward pauses Windows\\' Fast Startup, so that one start is a little slower; it\\'s back on after. '", card);
