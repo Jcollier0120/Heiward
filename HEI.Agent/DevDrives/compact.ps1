@@ -31,11 +31,14 @@
 #   -Mode Measure  prints the attached virtual disks as JSON (block by block too, as administrator).
 #
 # What can come back: a disk's file holds it in blocks (32 MB for a Dev Drive), and a compaction gives back only blocks
-# that hold no data at all. A file system spreads what it writes, ReFS more than most: on this job's first PC, drives
-# using about half their files had data in most of their blocks, and a run that promised 50 GB ("the file minus what's
-# used") won back 9.7. So the job reads each volume's map of the clusters it uses (as SYSTEM: Heiward's page can't),
-# counts the blocks holding none (VhdNative.cs's MeasureBlocks), and decides, promises and times everything by those
-# (Measure-Blocks). state.json's blocks keeps what it found, for the page.
+# the file has let go of, and it lets go only of a block a single trim covers whole. On this job's first PC a run that
+# promised 50 GB ("the file minus what's used") won back 9.7: some of that space lay in blocks holding data too (ReFS
+# spreads what it writes), and most of the rest in free blocks ReFS's own trims never covered whole (they come in
+# pieces at its 64 MB bands, which a Dev Drive's partition, 16 MB in, lays across half its blocks). So the job:
+#   - reads each volume's map of the clusters it uses and the disk's map of the blocks its file holds (as SYSTEM:
+#     Heiward's page can't), counts the blocks the file holds that hold no data (VhdNative.cs's MeasureBlocks), and
+#     decides, promises and times everything by those (Measure-Blocks); state.json's blocks keeps what it found;
+#   - trims exactly those blocks itself, one a range, while a file of its own holds the free space (Trim-Free).
 #
 # Why as Windows shuts down: as Windows starts, a person signing in within half a minute (a PIN, a face) beat the run
 # every time, and nothing on Windows Home holds the sign-in screen for it (a startup script needs Group Policy's script
@@ -383,7 +386,10 @@ function Measure-Blocks($s, $disks) {
 		try { $ok = [HeiVhd.Disks]::MeasureBlocks($d, [ref]$e) } catch { $e = -1; Log "measuring $($d.File) went wrong: $($_.Exception.Message)" }
 		$kept = @($kept | Where-Object { -not (Same $_.file $d.File) })
 		if ($ok) {
-			$kept += [pscustomobject]@{ file = $d.File; fileBytes = [long]$d.FileBytes; usedBytes = [long]$d.UsedBytes; dataBytes = [long]$d.Blocks.DataBytes; freeBytes = [long]$d.WinBytes; blockBytes = [long]$d.Blocks.BlockBytes; measuredUtc = (Iso (Now)); error = 0 }
+			$b = $d.Blocks
+			$kept += [pscustomobject]@{ file = $d.File; fileBytes = [long]$d.FileBytes; usedBytes = [long]$d.UsedBytes; dataBytes = [long]$b.DataBytes; freeBytes = [long]$d.WinBytes; blockBytes = [long]$b.BlockBytes; heldBlocks = [long]$b.HeldBlocks; mapped = [bool]$b.Mapped; measuredUtc = (Iso (Now)); error = 0 }
+			if ($b.HeldBlocks -lt 0) { Log "the disk of $($d.File) didn't say which blocks its file holds: going by the file's size" }
+			elseif (-not $b.Mapped) { Log "$($b.DataUnheld) blocks of $($d.File) hold data its file doesn't hold: its volume's map isn't laid out as its disk, so its blocks aren't trimmed through the disk" }
 		}
 		else {
 			Log "couldn't read which blocks of $($d.File) hold data: $(if ($e -eq -1) { 'an answer that didn''t add up' } else { [HeiVhd.VirtualDiskFile]::Message($e) })"
@@ -579,18 +585,25 @@ function Repair($plan) {
 
 # ---------------------------------------------------------------- one disk
 
-# Tells the disk which of its volumes' space holds nothing, in runs large enough for its file to let go of whole
-# blocks. The file system's own trims don't do (ReFS trims in pieces that straddle a virtual disk's blocks): a file
-# takes the free space for an instant, never written, and the file system trims it. Windows' retrim is the fallback.
+# Has the disk let go of its blocks that hold nothing. A file takes the volume's free space for an instant, never
+# written, so nothing else can have it; the blocks it covers whole are trimmed through the volume, block by block.
+# ReFS's own trims, of that file (FSCTL_FILE_LEVEL_TRIM) or Windows' retrim, come in pieces a virtual disk can't let
+# go of whole blocks for: on this PC's first run they freed 8 of 26 GB, on a scratch Dev Drive 2 of 29 blocks and
+# none. They're the fallback, for a disk whose blocks weren't measured (or whose volume's map isn't laid out as it).
 function Trim-Free($d) {
+	$block = if ($d.Blocks -and $d.Blocks.Mapped) { [long]$d.Blocks.BlockBytes } else { 0L }
 	foreach ($v in $d.Volumes) {
 		$f = [HeiVhd.Native]::Flush($v.Guid)
 		if ($f -ne 0) { Log "flushing $($v.Guid): $([HeiVhd.VirtualDiskFile]::Message($f))" }
 		$e = 0
+		$blocks = -1L
 		$t = [Diagnostics.Stopwatch]::StartNew()
 		$trimmed = 0L
-		try { $trimmed = [HeiVhd.Native]::TrimFreeSpace($v.Guid, $KeepFreeBytes, [ref]$e) } catch { Log "trimming $($v.Guid) went wrong: $($_.Exception.Message)" }
-		if ($trimmed -gt 0) { Log "trimmed $([math]::Round($trimmed / 1GB, 2)) GB of free space on $($v.Guid) in $([math]::Round($t.Elapsed.TotalSeconds, 1)) s"; continue }
+		try { $trimmed = [HeiVhd.Native]::TrimFreeSpace($v.Guid, $KeepFreeBytes, $block, [ref]$blocks, [ref]$e) } catch { Log "trimming $($v.Guid) went wrong: $($_.Exception.Message)" }
+		$took = [math]::Round($t.Elapsed.TotalSeconds, 1)
+		if ($trimmed -gt 0 -and $blocks -ge 0) { Log "trimmed $blocks whole blocks ($([math]::Round($blocks * $block / 1GB, 2)) GB) of free space on $($v.Guid) in $took s"; continue }
+		if ($block -gt 0) { Log "couldn't trim whole blocks on $($v.Guid)$(if ($e) { ': ' + [HeiVhd.VirtualDiskFile]::Message($e) }): the file system's trim instead" }
+		if ($trimmed -gt 0) { Log "the file system trimmed $([math]::Round($trimmed / 1GB, 2)) GB of free space on $($v.Guid) in $took s"; continue }
 		Log "the file system didn't trim $($v.Guid)$(if ($e) { ': ' + [HeiVhd.VirtualDiskFile]::Message($e) }): retrimming instead"
 		$target = if ($v.Paths.Count) { $v.Paths[0] } else { $v.Guid }
 		try {

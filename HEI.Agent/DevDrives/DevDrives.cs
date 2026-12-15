@@ -34,8 +34,9 @@ namespace HEI.Agent {
 	sealed record VirtualDisk(string File, IReadOnlyList<string> Letters, string Label, bool DevDrive, long FileBytes, long MaxBytes, long UsedBytes,
 		long SlackBytes, long GrowBytes, string HostRoot, long HostTotalBytes, long HostFreeBytes, long BeyondHostBytes) {
 		/// <summary>
-		/// What a compaction can really give back: the file's blocks holding no data, as the job last measured them (as
-		/// SYSTEM: Heiward can't read a volume's map itself; <see cref="DevDrives.Measured"/>). Null until it has.
+		/// What a compaction can really give back: the blocks the file holds that hold no data, as the job last measured
+		/// them (as SYSTEM: Heiward can't read a volume's map or ask the disk itself; <see cref="DevDrives.Measured"/>), which
+		/// the job trims before it compacts. Null until it has.
 		/// </summary>
 		public long? WinBytes { get; init; }
 

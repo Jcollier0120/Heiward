@@ -169,6 +169,19 @@ namespace HeiVhd {
 			foreach (bool used in data) if (used) b.DataBlocks++;
 			b.FileBytes = disk.FileBytes;
 			b.HeaderBytes = string.Equals(disk.Format, "vhd", StringComparison.OrdinalIgnoreCase) ? VhdHeaderBytes : VhdxHeaderBytes;
+			// Which blocks the file holds, as the disk says: then exactly those holding no data, not the file's size less
+			// the blocks holding data (a file system leaves some of what it has allocated unwritten: ReFS, about a gigabyte).
+			int heldError;
+			bool[] held = Native.HeldBlocks(disk.Device, virtualBytes, blockBytes, out heldError);
+			if (held != null) {
+				b.HeldBlocks = 0;
+				for (long i = 0; i < count; i++) {
+					bool h = i < held.LongLength && held[i];
+					if (h) b.HeldBlocks++;
+					if (h && !data[i]) b.FreeBlocks++;
+					if (!h && data[i]) b.DataUnheld++;
+				}
+			}
 			disk.Blocks = b;
 			return true;
 		}
@@ -197,17 +210,35 @@ namespace HeiVhd {
 		public long FileBytes;
 		/// <summary>What the file holds besides its blocks: its headers, log, block table and metadata.</summary>
 		public long HeaderBytes;
+		/// <summary>The blocks the file holds, as the disk says (DeviceDsmAction_Allocation); -1 when it wouldn't say.</summary>
+		public long HeldBlocks = -1;
+		/// <summary>The blocks the file holds that hold no data (when <see cref="HeldBlocks"/> is known).</summary>
+		public long FreeBlocks;
+		/// <summary>Blocks holding data the file doesn't hold: space a file system allocated and never wrote.</summary>
+		public long DataUnheld;
 
 		public long DataBytes { get { return DataBlocks * BlockBytes; } }
 
-		/// <summary>What a compaction can give back: the file's whole blocks beyond those holding data and its headers.</summary>
+		/// <summary>
+		/// What a compaction can give back, once those blocks are trimmed: the blocks the file holds that hold no data (no
+		/// more than the file beyond the blocks it keeps: a block it holds may take less than its size in the file); when
+		/// the disk won't say which it holds, the file's whole blocks beyond those holding data and its headers.
+		/// </summary>
 		public long FreeBytes {
 			get {
 				if (BlockBytes <= 0) return 0;
+				if (HeldBlocks >= 0) return Math.Max(0, Math.Min(FreeBlocks * BlockBytes, FileBytes - (HeldBlocks - FreeBlocks) * BlockBytes));
 				long free = FileBytes - HeaderBytes - DataBytes;
 				return free <= 0 ? 0 : free / BlockBytes * BlockBytes;
 			}
 		}
+
+		/// <summary>
+		/// The volume's clusters lie on the disk where its map says, so a block its free space covers can be trimmed
+		/// through the disk: the disk holds nearly every block holding data (a file system lays out some space it never
+		/// writes, ReFS about a gigabyte). Were the map's clusters not where they are on the disk, many would differ.
+		/// </summary>
+		public bool Mapped { get { return HeldBlocks >= 0 && DataUnheld <= Math.Max(64, DataBlocks / 10); } }
 	}
 
 	/// <summary>What GetStorageDependencyInformation said a volume rests on.</summary>
@@ -492,13 +523,30 @@ namespace HeiVhd {
 		/// <summary>
 		/// Has the file system tell the disk that the volume's free space holds nothing, in large runs: a file takes the
 		/// free space (allocated, never written: the virtual disk doesn't grow), the file system trims that file's whole
-		/// range (FSCTL_FILE_LEVEL_TRIM, its clusters and no others), and the file goes. A virtual disk then lets go of
-		/// every block of it wholly inside those runs, and a compaction gives them back. <paramref name="keepBytes"/> stay
-		/// free throughout. Returns the bytes trimmed (0 when the file system can't: the caller goes on without), and
-		/// <paramref name="error"/> the Win32 error of the step that stopped it.
+		/// range (FSCTL_FILE_LEVEL_TRIM, its clusters and no others), and the file goes. Returns the bytes trimmed (0 when
+		/// the file system can't: the caller goes on without), and <paramref name="error"/> the Win32 error of the step that
+		/// stopped it. A virtual disk lets go only of the blocks a single trim covers whole, and ReFS's trims don't (on a
+		/// Dev Drive it let go of 2 of 29 such blocks): see the overload that trims the blocks themselves.
 		/// </summary>
 		public static long TrimFreeSpace(string root, long keepBytes, out int error) {
+			long blocks;
+			return TrimFreeSpace(root, keepBytes, 0, out blocks, out error);
+		}
+
+		/// <summary>
+		/// Has the disk let go of the blocks of <paramref name="blockBytes"/> (its file's) that the volume's free space
+		/// covers whole. A file takes the free space (allocated, never written: the virtual disk doesn't grow), so nothing
+		/// else can have those clusters meanwhile; the blocks its clusters cover whole are trimmed through the volume, a
+		/// block a range, without the file system (whose own trims a virtual disk can't take whole blocks from: ReFS trims
+		/// in pieces at its 64 MB bands, which a Dev Drive's partition, 16 MB in, lays across half its 32 MB blocks); and
+		/// the file goes, unread. <paramref name="keepBytes"/> stay free throughout. Returns the bytes the file took (0 when
+		/// nothing was trimmed: the caller goes on without), <paramref name="blocks"/> the blocks trimmed whole (-1 when that
+		/// couldn't be done: the file system's own trim is used instead), and <paramref name="error"/> the Win32 error of the
+		/// step that stopped either. <paramref name="blockBytes"/> 0: the file system's trim alone.
+		/// </summary>
+		public static long TrimFreeSpace(string root, long keepBytes, long blockBytes, out long blocks, out int error) {
 			error = 0;
+			blocks = -1;
 			long total, free;
 			if (!Space(root, out total, out free)) { error = Marshal.GetLastWin32Error(); return 0; }
 			long size = (free - Math.Max(keepBytes, free / 50)) & ~((1L << 20) - 1);
@@ -520,10 +568,14 @@ namespace HeiVhd {
 				long allocated = AllocationOf(h);
 				if (allocated <= 0) return 0;
 				long length = Math.Min(size, allocated);
-				// The file system trims only what the file holds as written: its valid data is moved to its end, without
-				// writing (and without reading: the file goes unread, and is gone when closed).
+				// Its clusters count as written from here: its valid data is moved to its end, without writing (and without
+				// reading: the file goes unread, and is gone when closed).
 				if (!SetFileValidData(h, length)) { error = Marshal.GetLastWin32Error(); return 0; }
-				// One range a gigabyte at a time, all in one call.
+				if (blockBytes > 0) {
+					blocks = TrimWholeBlocks(h, root, blockBytes, out error);
+					if (blocks >= 0) return length;
+				}
+				// The file system trims only what the file holds as written. One range a gigabyte at a time, all in one call.
 				const long Chunk = 1L << 30;
 				int ranges = (int)((length + Chunk - 1) / Chunk);
 				int inputSize = 8 + 16 * ranges;
@@ -543,6 +595,184 @@ namespace HeiVhd {
 				}
 				finally { Marshal.FreeHGlobal(input); Marshal.FreeHGlobal(output); }
 			}
+		}
+
+		const int FsctlGetRetrievalPointers = 0x00090073, ErrorHandleEof = 38;
+		const int IoctlStorageManageDataSetAttributes = 0x002D9404;
+		const uint DsmTrim = 0x00000001, DsmAllocation = 0x80000005;
+
+		/// <summary>
+		/// Trims, through the volume, the blocks <paramref name="file"/>'s clusters cover whole: the file holds them, so
+		/// nothing else on the volume can. The blocks trimmed; -1, with <paramref name="error"/>, when it couldn't be done.
+		/// </summary>
+		static long TrimWholeBlocks(SafeFileHandle file, string root, long blockBytes, out int error) {
+			error = 0;
+			uint sectorsPerCluster, bytesPerSector, freeClusters, totalClusters;
+			if (!GetDiskFreeSpaceW(WithSlash(root), out sectorsPerCluster, out bytesPerSector, out freeClusters, out totalClusters)) { error = Marshal.GetLastWin32Error(); return -1; }
+			long clusterBytes = (long)sectorsPerCluster * bytesPerSector;
+			if (clusterBytes <= 0 || blockBytes % clusterBytes != 0) { error = -1; return -1; }
+			using (SafeFileHandle volume = CreateFileW(NoSlash(root), GenericRead | GenericWrite, ShareRead | ShareWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero)) {
+				if (volume.IsInvalid) { error = Marshal.GetLastWin32Error(); return -1; }
+				long offset = PartitionOffset(volume, out error);
+				if (offset < 0) return -1;
+				List<long[]> runs = Extents(file, clusterBytes, out error);
+				if (runs == null) return -1;
+				// Where the volume's clusters lie on its disk: the blocks are the disk's, the trim's ranges the volume's.
+				var starts = new List<long>();
+				foreach (long[] r in WholeBlocks(runs, offset, blockBytes)) for (long b = r[0]; b < r[1]; b++) starts.Add(b * blockBytes - offset);
+				error = Dsm(volume, DsmTrim, starts, blockBytes);
+				return error == 0 ? starts.Count : -1;
+			}
+		}
+
+		/// <summary>A partition's offset on its disk, through a handle to its volume; -1 with <paramref name="error"/>.</summary>
+		static long PartitionOffset(SafeFileHandle volume, out int error) {
+			error = 0;
+			IntPtr part = Marshal.AllocHGlobal(256);
+			try {
+				int returned;
+				// PARTITION_INFORMATION_EX: PartitionStyle, then StartingOffset, PartitionLength.
+				if (!DeviceIoControl(volume, IoctlDiskPartitionInfoEx, IntPtr.Zero, 0, part, 256, out returned, IntPtr.Zero)) { error = Marshal.GetLastWin32Error(); return -1; }
+				long offset = Marshal.ReadInt64(part, 8);
+				if (offset < 0) error = -1;
+				return offset;
+			}
+			finally { Marshal.FreeHGlobal(part); }
+		}
+
+		/// <summary>A file's clusters on its volume, as runs of bytes from the volume's start, in order and joined where they touch.</summary>
+		static List<long[]> Extents(SafeFileHandle file, long clusterBytes, out int error) {
+			error = 0;
+			var runs = new List<long[]>();
+			const int Size = 1 << 16;
+			IntPtr input = Marshal.AllocHGlobal(8), output = Marshal.AllocHGlobal(Size);
+			try {
+				long vcn = 0;
+				while (true) {
+					Marshal.WriteInt64(input, 0, vcn);
+					int returned;
+					bool ok = DeviceIoControl(file, FsctlGetRetrievalPointers, input, 8, output, Size, out returned, IntPtr.Zero);
+					int e = ok ? 0 : Marshal.GetLastWin32Error();
+					if (e == ErrorHandleEof) break;
+					if (!ok && e != ErrorMoreData) { error = e; return null; }
+					// RETRIEVAL_POINTERS_BUFFER: ExtentCount, StartingVcn, then { NextVcn, Lcn } each.
+					int count = Marshal.ReadInt32(output, 0);
+					long prev = Marshal.ReadInt64(output, 8);
+					for (int i = 0; i < count; i++) {
+						long next = Marshal.ReadInt64(output, 16 + 16 * i), lcn = Marshal.ReadInt64(output, 24 + 16 * i);
+						if (lcn >= 0 && next > prev) runs.Add(new long[] { lcn * clusterBytes, (lcn + next - prev) * clusterBytes });
+						prev = next;
+					}
+					if (ok || count == 0) break;
+					vcn = prev;
+				}
+			}
+			finally { Marshal.FreeHGlobal(input); Marshal.FreeHGlobal(output); }
+			return Join(runs);
+		}
+
+		/// <summary>Runs of bytes, in order, those that touch or overlap joined.</summary>
+		public static List<long[]> Join(List<long[]> runs) {
+			runs.Sort(delegate (long[] a, long[] b) { return a[0].CompareTo(b[0]); });
+			var joined = new List<long[]>();
+			foreach (long[] r in runs) {
+				if (joined.Count > 0 && r[0] <= joined[joined.Count - 1][1]) joined[joined.Count - 1][1] = Math.Max(joined[joined.Count - 1][1], r[1]);
+				else joined.Add(new long[] { r[0], r[1] });
+			}
+			return joined;
+		}
+
+		/// <summary>
+		/// The disk's blocks that runs of a volume's bytes (joined, from <see cref="Join"/>) cover whole, the volume
+		/// <paramref name="offset"/> bytes into its disk: for each run, its first such block and the one past its last.
+		/// </summary>
+		public static List<long[]> WholeBlocks(List<long[]> runs, long offset, long blockBytes) {
+			var blocks = new List<long[]>();
+			foreach (long[] r in runs) {
+				long first = (offset + r[0] + blockBytes - 1) / blockBytes, end = (offset + r[1]) / blockBytes;
+				if (end > first) blocks.Add(new long[] { first, end });
+			}
+			return blocks;
+		}
+
+		/// <summary>
+		/// IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES with no output: <paramref name="action"/> on a range of
+		/// <paramref name="length"/> at each of <paramref name="starts"/>, 256 at a time. The Win32 error, 0 when it worked.
+		/// </summary>
+		static int Dsm(SafeFileHandle h, uint action, List<long> starts, long length) {
+			for (int at = 0; at < starts.Count; at += 256) {
+				int count = Math.Min(256, starts.Count - at);
+				// DEVICE_MANAGE_DATA_SET_ATTRIBUTES (28 bytes), then its DEVICE_DATA_SET_RANGEs from 32.
+				int size = 32 + 16 * count;
+				IntPtr input = Marshal.AllocHGlobal(size);
+				try {
+					for (int i = 0; i < 32; i += 4) Marshal.WriteInt32(input, i, 0);
+					Marshal.WriteInt32(input, 0, 28);
+					Marshal.WriteInt32(input, 4, unchecked((int)action));
+					Marshal.WriteInt32(input, 20, 32);
+					Marshal.WriteInt32(input, 24, 16 * count);
+					for (int i = 0; i < count; i++) {
+						Marshal.WriteInt64(input, 32 + 16 * i, starts[at + i]);
+						Marshal.WriteInt64(input, 40 + 16 * i, length);
+					}
+					int returned;
+					if (!DeviceIoControl(h, IoctlStorageManageDataSetAttributes, input, size, IntPtr.Zero, 0, out returned, IntPtr.Zero)) return Marshal.GetLastWin32Error();
+				}
+				finally { Marshal.FreeHGlobal(input); }
+			}
+			return 0;
+		}
+
+		/// <summary>
+		/// Which of a virtual disk's blocks its file holds, as the disk says (DeviceDsmAction_Allocation, a question that
+		/// changes nothing, though Windows wants it asked on a handle that may write: administrator rights). Null, with
+		/// <paramref name="error"/>, when it won't say, or says it in pieces other than <paramref name="blockBytes"/>.
+		/// </summary>
+		public static bool[] HeldBlocks(string device, long diskBytes, long blockBytes, out int error) {
+			error = 0;
+			if (string.IsNullOrEmpty(device) || blockBytes <= 0 || diskBytes <= 0) { error = -1; return null; }
+			long count = (diskBytes + blockBytes - 1) / blockBytes;
+			if (count > int.MaxValue) { error = -1; return null; }
+			var held = new bool[count];
+			using (SafeFileHandle h = CreateFileW(device, GenericRead | GenericWrite, ShareRead | ShareWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero)) {
+				if (h.IsInvalid) { error = Marshal.GetLastWin32Error(); return null; }
+				// 16 GB at a time: 512 blocks of 32 MB, an answer of a few hundred bytes.
+				long chunk = blockBytes * 512;
+				const int Size = 1 << 12;
+				IntPtr input = Marshal.AllocHGlobal(48), output = Marshal.AllocHGlobal(Size);
+				try {
+					for (long start = 0; start < diskBytes; start += chunk) {
+						long length = Math.Min(chunk, diskBytes - start);
+						for (int i = 0; i < 48; i += 4) Marshal.WriteInt32(input, i, 0);
+						Marshal.WriteInt32(input, 0, 28);
+						Marshal.WriteInt32(input, 4, unchecked((int)DsmAllocation));
+						Marshal.WriteInt32(input, 20, 32);
+						Marshal.WriteInt32(input, 24, 16);
+						Marshal.WriteInt64(input, 32, start);
+						Marshal.WriteInt64(input, 40, length);
+						int returned;
+						if (!DeviceIoControl(h, IoctlStorageManageDataSetAttributes, input, 48, output, Size, out returned, IntPtr.Zero)) { error = Marshal.GetLastWin32Error(); return null; }
+						// DEVICE_MANAGE_DATA_SET_ATTRIBUTES_OUTPUT: OutputBlockOffset at 28, OutputBlockLength at 32; the block,
+						// DEVICE_DATA_SET_LB_PROVISIONING_STATE: Size, Version, SlabSizeInBytes, then (version 1) a ULONG offset
+						// delta, bit count and bitmap length, or (version 2, 40 bytes) ULONGLONG delta and count, then the bits.
+						int at = Marshal.ReadInt32(output, 28), blockLength = Marshal.ReadInt32(output, 32);
+						if (at <= 0 || blockLength < 28 || at + blockLength > returned) { error = -1; return null; }
+						int version = Marshal.ReadInt32(output, at + 4);
+						long slab = Marshal.ReadInt64(output, at + 8), delta, bits;
+						int map;
+						if (version >= 40) { delta = Marshal.ReadInt64(output, at + 16); bits = Marshal.ReadInt64(output, at + 24); map = at + 36; }
+						else { delta = (uint)Marshal.ReadInt32(output, at + 16); bits = (uint)Marshal.ReadInt32(output, at + 20); map = at + 28; }
+						if (slab != blockBytes || delta != 0 || bits != (length + slab - 1) / slab || map + (bits + 31) / 32 * 4 > returned) { error = -1; return null; }
+						long first = start / blockBytes;
+						for (long i = 0; i < bits; i++) {
+							uint word = (uint)Marshal.ReadInt32(output, map + (int)(i / 32) * 4);
+							held[first + i] = (word & (1u << (int)(i % 32))) != 0;
+						}
+					}
+				}
+				finally { Marshal.FreeHGlobal(input); Marshal.FreeHGlobal(output); }
+			}
+			return held;
 		}
 
 		[DllImport("kernel32.dll", SetLastError = true)]

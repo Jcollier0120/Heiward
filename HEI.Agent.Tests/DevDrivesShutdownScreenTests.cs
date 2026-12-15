@@ -423,6 +423,18 @@ public sealed class DevDrivesShutdownScreenTests {
 	}
 
 	[Fact]
+	public void TheTrim_TakesWholeBlocks_OnlyWhereTheCountIsLaidOutAsTheDisk_ElseTheFileSystemsTrim() {
+		// ReFS's own trims made a Dev Drive's file let go of 2 of 29 free blocks (2026-12-15): the job trims them itself.
+		string script = Script;
+		int start = script.IndexOf("\nfunction Trim-Free", StringComparison.Ordinal);
+		string trim = script[start..script.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+		Assert.Contains("$block = if ($d.Blocks -and $d.Blocks.Mapped) { [long]$d.Blocks.BlockBytes } else { 0L }", trim);
+		Assert.Contains("[HeiVhd.Native]::TrimFreeSpace($v.Guid, $KeepFreeBytes, $block, [ref]$blocks, [ref]$e)", trim);
+		Assert.Contains("the file system's trim instead", trim);
+		Assert.Contains("heldBlocks = [long]$b.HeldBlocks; mapped = [bool]$b.Mapped", script);
+	}
+
+	[Fact]
 	public void TheServicesAndTheList_AndDetailedStatusMessages_FollowArmingOnEveryWayInAndOut() {
 		string script = Script;
 		string Function(string name) {

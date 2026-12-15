@@ -137,6 +137,25 @@ public sealed class DevDrivesTests {
 		// With data in all 2124 of them, nothing (what compaction left it at, 2026-12-15).
 		Assert.Equal(0, new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 2124, FileBytes = 71273807872, HeaderBytes = HeiVhd.Disks.VhdxHeaderBytes }.FreeBytes);
 		Assert.Equal(0, new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 3000, FileBytes = 71273807872 }.FreeBytes);
+		// When the disk says which blocks its file holds: exactly those holding no data (E: after the first run, 599 of 2124).
+		var exact = new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 1545, FileBytes = 71273807872, HeaderBytes = HeiVhd.Disks.VhdxHeaderBytes, HeldBlocks = 2124, FreeBlocks = 599, DataUnheld = 20 };
+		Assert.Equal(599 * Block, exact.FreeBytes);
+		Assert.True(exact.Mapped);
+		// D:'s: 299 of 2245 blocks, but its 70.00 GB file keeps 1946 blocks: 9.19 GB can come back, not 9.34.
+		var d = new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 1980, FileBytes = 75166121984, HeldBlocks = 2245, FreeBlocks = 299, DataUnheld = 34 };
+		Assert.Equal(75166121984 - 1946 * Block, d.FreeBytes);
+		// Many blocks holding data the file doesn't hold: the volume's map isn't laid out as the disk, so no trimming through it.
+		Assert.False(new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 1545, HeldBlocks = 2124, DataUnheld = 400 }.Mapped);
+		Assert.False(new HeiVhd.Blocks { BlockBytes = Block, DataBlocks = 1545 }.Mapped);
+
+		// The blocks a file's clusters cover whole, its runs joined where they touch (ReFS splits them at its 64 MB bands).
+		var runs = new List<long[]> { new[] { 64 * MB, 96 * MB }, new[] { 16 * MB, 64 * MB }, new[] { 200 * MB, 210 * MB }, new[] { 300 * MB, 400 * MB } };
+		List<long[]> joined = HeiVhd.Native.Join(runs);
+		Assert.Equal([16 * MB, 96 * MB], joined[0]);
+		Assert.Equal(3, joined.Count);
+		// 16 MB into the disk: the volume's 16-96 MB are the disk's 32-112 MB, blocks 1 and 2; 300-400 MB, blocks 10 to 12.
+		Assert.Equal([[1L, 3L], [10L, 13L]], HeiVhd.Native.WholeBlocks(joined, 16 * MB, Block));
+
 		// A disk not measured promises nothing; measured, never more than its slack.
 		var disk = new HeiVhd.Disk { FileBytes = 74 * GB };
 		disk.Volumes.Add(new HeiVhd.Volume { TotalBytes = 75 * GB, FreeBytes = 40 * GB, Known = true });
