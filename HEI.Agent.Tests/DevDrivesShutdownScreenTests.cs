@@ -47,7 +47,7 @@ public sealed class DevDrivesShutdownScreenTests {
 	static readonly string[] Wanted = ["Now", "Iso", "Log", "Same", "Read-Json", "Write-Json", "Load-State", "Save-State", "Add-Run",
 		"Get-Details", "Show-Details", "Hide-Details", "Sync-Details", "Get-Rate", "Estimate-Seconds", "Time-Text", "Step-Line", "Disk-Name",
 		"Describe-Disk", "Plan-Steps", "Step-Seconds", "Name-Next", "Test-SignedIn", "Test-OutOfTime", "Fresh", "Do-Run", "Start-Run",
-		"Finish-Shutdown", "Finish-Run", "Do-Boot", "Is-JobService", "Get-Order", "Sync-Order"];
+		"Finish-Shutdown", "Finish-Run", "Do-Boot", "Is-JobService", "Get-Order", "Sync-Order", "Trim-Free"];
 
 	/// <summary>
 	/// Runs <paramref name="steps"/> in Windows PowerShell with compact.ps1's own variables and the functions above, from
@@ -420,6 +420,93 @@ public sealed class DevDrivesShutdownScreenTests {
 		Assert.Contains("int.TryParse(args[0], NumberStyles.None, CultureInfo.InvariantCulture, out n) && n >= 1) step = n;", service);
 		Assert.Contains("\" -Mode Shutdown -Step \" + step.ToString(CultureInfo.InvariantCulture)", service);
 		Assert.Contains("'Shutdown' { Do-Run $plan $Step }", script);
+	}
+
+	[Fact]
+	public void EachStep_MeasuresItsDiskAfresh_BeforeItCompactsIt() {
+		// 1.12.6 compacted each disk as Windows gave it, unmeasured: its trim fell back to the file system's, and the first
+		// PC's run won 0.53 of the 28 GB it was armed for (2026-12-15).
+		if (WindowsPowerShell() == null) return;
+		string[] said = RunSteps(RunStubs + """
+
+			# As Windows gives them: a new object each time, never measured.
+			function Get-Attached { @($script:Disks | ForEach-Object { [pscustomobject]@{ File = $_.File; FileBytes = $_.FileBytes; WinBytes = 0L; Blocks = $null } }) }
+			function Measure-Blocks($s, $disks) {
+				foreach ($d in @($disks)) { $d.Blocks = 'measured'; $d.WinBytes = @($script:Disks | Where-Object { $_.File -eq $d.File })[0].WinBytes }
+				@($disks)
+			}
+			function Compact-Disk($plan, $d) {
+				[Console]::WriteLine("compacted $($d.File): measured $([bool]$d.Blocks), $($d.WinBytes / 1GB) GB")
+				[pscustomobject]@{ file = $d.File; beforeBytes = [long]$d.FileBytes; afterBytes = [long]($d.FileBytes - $d.WinBytes); wonBytes = [long]$d.WinBytes; seconds = 100.0; outcome = 'done'; why = '' }
+			}
+			Armed; Do-Run $plan 1; Do-Run $plan 2; Say-Runs
+			""");
+		Assert.Equal([
+			@"compacted C:\Dev Data.vhdx: measured True, 43 GB",
+			@"compacted C:\Dev Projects.vhdx: measured True, 12 GB",
+			"disarmed",
+			"runs=1 at=shutdown outcome=done won=55 disks=2 tries=0 ran=False run=False",
+		], said.Where(l => !l.StartsWith("named ", StringComparison.Ordinal)));
+	}
+
+	[Fact]
+	public void TheTrim_TakesWholeBlocks_ByTheDisksMeasure_MeasuringItIfItCameUnmeasured_AndSaysWhyWhenItCant() {
+		if (WindowsPowerShell() == null) return;
+		string[] said = RunSteps("""
+			Add-Type -TypeDefinition @'
+			namespace HeiVhd {
+				public class Blocks { public bool Mapped { get; set; } public long BlockBytes { get; set; } public long HeldBlocks { get; set; } public Blocks() { BlockBytes = 33554432; HeldBlocks = 100; } }
+				public static class Native {
+					public static int Flush(string root) { return 0; }
+					public static long TrimFreeSpace(string root, long keep, long blockBytes, out long blocks, out int error) {
+						System.Console.WriteLine("trim " + root + " by " + (blockBytes > 0 ? (blockBytes >> 20) + " MB blocks" : "the file system"));
+						blocks = blockBytes > 0 ? 7 : -1; error = 0; return 40L << 30;
+					}
+				}
+				public static class Disks {
+					public static int Answer;
+					public static bool MeasureBlocks(System.Management.Automation.PSObject disk, out int error) {
+						error = Answer;
+						if (Answer != 0) return false;
+						disk.Properties["Blocks"].Value = new Blocks { Mapped = true };
+						disk.Properties["WinBytes"].Value = 19L << 30;
+						return true;
+					}
+				}
+				public static class VirtualDiskFile { public static string Message(int e) { return "error " + e; } }
+			}
+			'@
+			function Disk($blocks) { [pscustomobject]@{ File = 'C:\Dev Data.vhdx'; WinBytes = 0L; Blocks = $blocks; Volumes = @([pscustomobject]@{ Guid = 'E'; Paths = @('E:\') }) } }
+			function Logged {
+				if (Test-Path $LogFile) { Get-Content $LogFile | ForEach-Object { [Console]::WriteLine('log: ' + ($_ -replace '^\S+ \[\S+\] ', '' -replace 'in [\d.]+ s$', 'in N s')) }; Remove-Item $LogFile }
+			}
+			[Console]::WriteLine('-- measured')
+			Trim-Free (Disk (New-Object HeiVhd.Blocks -Property @{ Mapped = $true })); Logged
+			[Console]::WriteLine('-- measured, but its volume''s map isn''t laid out as its disk')
+			Trim-Free (Disk (New-Object HeiVhd.Blocks -Property @{ Mapped = $false })); Logged
+			[Console]::WriteLine('-- unmeasured')
+			Trim-Free (Disk $null); Logged
+			[Console]::WriteLine('-- unmeasured, and it can''t be')
+			[HeiVhd.Disks]::Answer = 5; Trim-Free (Disk $null); Logged
+			""");
+		Assert.Equal([
+			"-- measured",
+			"trim E by 32 MB blocks",
+			"log: trimmed 7 whole blocks (0.22 GB) of free space on E in N s",
+			"-- measured, but its volume's map isn't laid out as its disk",
+			"trim E by the file system",
+			@"log: C:\Dev Data.vhdx: its volume's map isn't laid out as its disk, so the file system trims it, not whole blocks",
+			"log: the file system trimmed 40 GB of free space on E in N s",
+			"-- unmeasured",
+			"trim E by 32 MB blocks",
+			@"log: C:\Dev Data.vhdx came to its trim unmeasured: measured now, 19 GB in blocks holding no data",
+			"log: trimmed 7 whole blocks (0.22 GB) of free space on E in N s",
+			"-- unmeasured, and it can't be",
+			"trim E by the file system",
+			@"log: C:\Dev Data.vhdx came to its trim unmeasured: couldn't measure it (error 5)",
+			@"log: C:\Dev Data.vhdx: its blocks weren't measured, so the file system trims it, not whole blocks",
+			"log: the file system trimmed 40 GB of free space on E in N s",
+		], said);
 	}
 
 	[Fact]

@@ -247,10 +247,13 @@ public sealed class DevDrivesShutdownTests {
 	[Fact]
 	public void OnlyThisJob_RunsAfterSignOut_AndAnOlderOneIsOfferedIt() {
 		var plan = new DevDrivesPlan { Disks = [@"C:\Dev Data.vhdx"] };
-		Assert.Equal(4, DevDrives.JobVersion);
+		Assert.Equal(5, DevDrives.JobVersion);
 		Assert.True(Look(null).AfterSignOut);
-		Assert.True(Look(plan, installed: 4).AfterSignOut);
-		Assert.False(Look(plan, installed: 4).UpdateReady);
+		Assert.True(Look(plan, installed: 5).AfterSignOut);
+		Assert.False(Look(plan, installed: 5).UpdateReady);
+		// Version 4 measures, but its steps compacted their disks unmeasured, so it never trimmed whole blocks: it's offered 5.
+		Assert.True(Look(plan, installed: 4).UpdateReady);
+		Assert.True(Look(plan, installed: 4).Measures);
 		// Version 3 runs after sign-out too, but goes by its files' unused space: it's offered the one that measures.
 		Assert.True(Look(plan, installed: 3).AfterSignOut);
 		Assert.True(Look(plan, installed: 3).UpdateReady);
