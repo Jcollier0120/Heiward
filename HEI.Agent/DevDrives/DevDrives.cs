@@ -353,6 +353,8 @@ namespace HEI.Agent {
 		}
 
 		public static Look Now(DateTime? nowUtc = null) {
+			// The demo (DemoMode, HEIWARD_DEMO=1): its made-up PC's Dev Drives and job, never this one's.
+			if (DemoMode.World is { } demo) return demo.DevDrives(nowUtc ?? DateTime.UtcNow);
 			DevDrivesState? state = State();
 			return new(Measured(Measure(), state), Plan(), state, RunningFile(), DevDrivesNotes.Load(), nowUtc ?? DateTime.UtcNow,
 				InstalledJobVersion(), JobVersion, FastStartupOn());

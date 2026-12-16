@@ -126,38 +126,26 @@ namespace HEI.Agent {
 			var walks = repos.Where(r => Directory.Exists(Path.Combine(r, ".git")) || !Path.Exists(Path.Combine(r, ".git")))
 				.Select(r => (Repo: r, Walk: WalkBuildOutputs(r, ct))).ToList();
 
-			report.Categories.Add(new DevCategory(Projects, "Build outputs and dependencies in your projects",
-				"node_modules, bin and obj, Gradle build folders, target, Python virtual environments. The next install or build recreates them. " +
-				$"Checked in projects untouched for {cfg.StaleProjectDays} days.",
+			report.Categories.Add(Category(Projects, cfg,
 				walks.Select(w => ProjectItem(w.Repo, w.Walk.Outputs, staleBefore)).Where(i => i != null).Select(i => i!)
 					.OrderByDescending(i => i.Bytes).ToList()));
 
-			report.Categories.Add(new DevCategory(Orphans, "Build outputs with no project beside them",
-				"bin and obj folders whose project file is gone (a project renamed or moved, usually), with nothing in them that git keeps. " +
-				"Nothing proves a build made them, so they're never checked and never cleaned automatically: look at each before you clean it.",
+			report.Categories.Add(Category(Orphans, cfg,
 				walks.Where(w => w.Walk.Orphans.Count > 0 && Directory.Exists(Path.Combine(w.Repo, ".git")))
 					.SelectMany(w => OrphanItems(w.Repo, w.Walk.Orphans, ct)).OrderByDescending(i => i.Bytes).ToList()));
 
-			report.Categories.Add(new DevCategory(Worktrees, "Git worktrees",
-				"Extra working folders of a repository; AI coding agents leave many behind. Git removes one only when it has no uncommitted changes, " +
-				"and it's offered only when its commits are pushed and nothing works in it (a program, or a Claude Code session in the last day). The branch stays.",
+			report.Categories.Add(Category(Worktrees, cfg,
 				repos.SelectMany(r => WorktreeItems(r, staleBefore, ct, use, resting))
 					.Concat(UnreadRepoWorktrees(repos, ct, use, resting, path => cfg.OnRequestDriveOf(path) ?? AgentConfig.DriveOf(path) ?? Path.GetPathRoot(path) ?? path))
 					.OrderByDescending(i => i.Bytes).ToList()));
 
-			report.Categories.Add(new DevCategory(Caches, "Package and build caches",
-				"Downloads that Gradle, NuGet, npm and other tools keep, where their settings put them (a Dev Drive, say). They're downloaded again when " +
-				"a build needs them, so the next build is slower. Never checked for you, but for a folder a tool moved its cache away from: nothing uses it.",
+			report.Categories.Add(Category(Caches, cfg,
 				CacheItems(resting).OrderByDescending(i => i.Bytes).ToList()));
 
-			report.Categories.Add(new DevCategory(Android, "Android emulators",
-				"Emulator system images that no emulator uses (checked), and emulators you haven't started in a while. Deleting an emulator deletes the apps and data inside it.",
+			report.Categories.Add(Category(Android, cfg,
 				AndroidItems(staleBefore, resting).OrderByDescending(i => i.Bytes).ToList()));
 
-			report.Categories.Add(new DevCategory(Temp, "Temporary files and crash dumps",
-				$"Files in your Temp folder untouched for {ForDays(cfg.TempUntouchedDays)} (never a folder a program still holds, nor the caches tools keep there), " +
-				"Claude Code sessions' temp files idle as long (never those of a session that's running, can be resumed or has a file open), " +
-				"and crash dumps apps left behind.",
+			report.Categories.Add(Category(Temp, cfg,
 				TempItems(cfg.TempUntouchedDays, resting, ct: ct).ToList()));
 
 			// Main checkouts only (a git worktree's .git is a file): what each uses, and where it's hosted.
@@ -173,6 +161,35 @@ namespace HEI.Agent {
 				.OrderByDescending(r => r.Merged.Count).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList();
 			report.DurationSec = Math.Round(timer.Elapsed.TotalSeconds, 1);
 			return report;
+		}
+
+		/// <summary>
+		/// A category of the check, with its title and what it says of itself on the page, as the check makes it: for <see cref="Run"/>,
+		/// and for the demo's made-up check (<see cref="DemoWorld"/>), which shows the page as a customer's.
+		/// </summary>
+		internal static DevCategory Category(string key, AgentConfig cfg, List<DevItem> items) {
+			var (title, explain) = key switch {
+				Projects => ("Build outputs and dependencies in your projects",
+					"node_modules, bin and obj, Gradle build folders, target, Python virtual environments. The next install or build recreates them. " +
+					$"Checked in projects untouched for {cfg.StaleProjectDays} days."),
+				Orphans => ("Build outputs with no project beside them",
+					"bin and obj folders whose project file is gone (a project renamed or moved, usually), with nothing in them that git keeps. " +
+					"Nothing proves a build made them, so they're never checked and never cleaned automatically: look at each before you clean it."),
+				Worktrees => ("Git worktrees",
+					"Extra working folders of a repository; AI coding agents leave many behind. Git removes one only when it has no uncommitted changes, " +
+					"and it's offered only when its commits are pushed and nothing works in it (a program, or a Claude Code session in the last day). The branch stays."),
+				Caches => ("Package and build caches",
+					"Downloads that Gradle, NuGet, npm and other tools keep, where their settings put them (a Dev Drive, say). They're downloaded again when " +
+					"a build needs them, so the next build is slower. Never checked for you, but for a folder a tool moved its cache away from: nothing uses it."),
+				Android => ("Android emulators",
+					"Emulator system images that no emulator uses (checked), and emulators you haven't started in a while. Deleting an emulator deletes the apps and data inside it."),
+				Temp => ("Temporary files and crash dumps",
+					$"Files in your Temp folder untouched for {ForDays(cfg.TempUntouchedDays)} (never a folder a program still holds, nor the caches tools keep there), " +
+					"Claude Code sessions' temp files idle as long (never those of a session that's running, can be resumed or has a file open), " +
+					"and crash dumps apps left behind."),
+				_ => throw new ArgumentOutOfRangeException(nameof(key), key, "Not a category of the developer check."),
+			};
+			return new DevCategory(key, title, explain, items);
 		}
 
 		/// <summary>

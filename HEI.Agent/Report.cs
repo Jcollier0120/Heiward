@@ -831,6 +831,14 @@ namespace HEI.Agent {
 		/// <summary>The relations that are the same picture, pixel for pixel: the ones pre-checked.</summary>
 		internal static bool IsPlainCopy(string relation) => relation is "identical" or "smaller" or "compressed" or "resaved";
 
+		/// <summary>An identical set's keep reason.</summary>
+		internal const string IdenticalReason = "identical files; kept the one with the original-looking name and folder";
+
+		/// <summary>A look-alike set's keep reason: nothing is checked, the keeper only suggested (by resolution, or the first taken).</summary>
+		internal static string SimilarReason(bool wordsDiffer, bool byResolution) =>
+			(wordsDiffer ? "your pick: these look alike, but their words differ" : "your pick: these are different shots or edits") + " (suggested: " +
+			(byResolution ? "the highest resolution" : "the first one taken") + ")";
+
 		static ReportGroup BuildGroup(List<DuplicateItem> items, ContentHashes hashes, IFingerprints fingerprints, BurstSeries bursts) {
 			bool isImage = items[0].IsImage;
 			(DuplicateItem keep, string reason) = PickKeeper(items);
@@ -857,12 +865,11 @@ namespace HEI.Agent {
 				: reportItems.Any(i => i.Suggested) ? "copies" : "similar";
 			const string EnlargedNote = "a smaller file looks like the original (it has the capture date, or it's older), so the larger one may be an enlarged copy";
 			if (kind == "identical")
-				reason = "identical files; kept the one with the original-looking name and folder";
+				reason = IdenticalReason;
 			else if (reportItems.Any(i => i.Relation == "original"))
 				reason = kind == "similar" ? $"your pick: {EnlargedNote}" : $"{reason}; but {EnlargedNote}: that one is your call";
 			else if (kind == "similar")
-				reason = (reportItems.Any(i => i.Relation == "wording") ? "your pick: these look alike, but their words differ" : "your pick: these are different shots or edits") + " (suggested: " +
-					(reason.StartsWith("highest resolution", StringComparison.Ordinal) ? "the highest resolution" : "the first one taken") + ")";
+				reason = SimilarReason(reportItems.Any(i => i.Relation == "wording"), reason.StartsWith("highest resolution", StringComparison.Ordinal));
 			return new ReportGroup(GroupKey(items.Select(i => i.Path)), kind, isImage ? "image" : "video", keep.Path, reason,
 				reportItems.Where(i => i.Suggested).Sum(i => i.Size), items.Min(i => i.Similarity), reportItems);
 		}

@@ -99,6 +99,8 @@ namespace HEI.Agent {
 		/// </para>
 		/// </summary>
 		public static List<string> Roots(AgentConfig cfg, List<string>? notes = null) {
+			// The demo (DemoMode, HEIWARD_DEMO=1): its made-up PC's drives and folders: nothing on this PC is looked at.
+			if (DemoMode.World is { } demo) return demo.Roots();
 			var candidates = new List<string>();
 			if (cfg.ScanAllDrives) {
 				foreach (DriveInfo drive in FixedDrives())
