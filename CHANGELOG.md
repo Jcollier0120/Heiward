@@ -2,6 +2,18 @@
 
 Each version of Heiward, newest first: what's new, what changed, and what to do before updating.
 
+## 1.12.9
+
+**Nothing changes for you in this version: it adds a demo of Heiward, used to make its pictures and videos.**
+
+### What changed
+
+- Heiward's pictures and walkthrough video now come from a demo PC made up for them, so they show no real person's drives, folders or photos. Heiward on your PC works exactly as before.
+
+### Before you update
+
+- Nothing: it updates itself as usual.
+
 ## 1.12.8
 
 **Heiward now names its maker as the Microsoft Store does.**
