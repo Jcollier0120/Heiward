@@ -803,6 +803,8 @@ namespace HEI.Agent {
 
 		/// <summary>The graphics cards, looked up at most every 5 minutes: the page asks on every poll, and cards rarely come or go.</summary>
 		static IReadOnlyList<GpuAdapter> Gpus() {
+			// The demo (DemoMode, HEIWARD_DEMO=1): its made-up PC's graphics cards, never this one's.
+			if (DemoMode.World is { } demo) return demo.Gpus;
 			lock (gpusLock) {
 				if (gpusAt < 0 || Environment.TickCount64 - gpusAt > 5 * 60_000) {
 					gpus = GpuAdapters.List();
@@ -874,7 +876,7 @@ namespace HEI.Agent {
 		/// This PC's drives at a glance alone, for Manor's disk tile (/api/glance): read as <see cref="State"/> reads it, the
 		/// report, the index, the decisions and the developer and games reports, and nothing else.
 		/// </summary>
-		static DiskGlance Glance(AgentConfig cfg) {
+		internal static DiskGlance Glance(AgentConfig cfg) {
 			ScanIndex? index = ScanIndex.Load();
 			var decisions = DecisionStore.Load();
 			var pending = Estate.PageSets.Groups().Where(g => !decisions.ContainsKey(g.Key)).ToList();
@@ -895,7 +897,7 @@ namespace HEI.Agent {
 		}
 
 		/// <summary>Everything the page draws, in one poll.</summary>
-		static object State(AgentConfig cfg) {
+		internal static object State(AgentConfig cfg) {
 			// The last report, whichever build made it, read once; the page shows this build's own (Report.Load).
 			Report? anyReport = Report.LoadAny();
 			Report? report = anyReport?.Build == AppBuild.Current ? anyReport : null;
@@ -965,13 +967,13 @@ namespace HEI.Agent {
 				hotspots = ExplorerView.Hotspots(pending, 6),
 				scan = ScanView(),
 				// Another of the person's PCs scanning this one, or this one scanning another's (Estate.ScanForOthers); null without the Estate.
-				remote = Estate.ScanForOthers.View(),
+				remote = DemoMode.World != null ? null : Estate.ScanForOthers.View(), // the demo's PC has no Estate to ask
 				setup = StoreSetup.View(cfg.Port),
 				// A new install's tour opens by itself once the setup is done (PageTour): the install says so, not the browser.
 				tourDue = PageTour.Due,
 				agent = AgentView(cfg),
 				// Settings' About: this build ("1.6.0+<commit>") and where it came from.
-				about = new { build = AppBuild.Current, store = StorePackage.IsPackaged, dev = DevBuild.Current, update = SelfUpdate.View(cfg) },
+				about = DemoMode.World?.About ?? new { build = AppBuild.Current, store = StorePackage.IsPackaged, dev = DevBuild.Current, update = SelfUpdate.View(cfg) },
 				ai,
 				accelerators = AcceleratorView(ai),
 				gpu = GpuView(cfg),
@@ -987,7 +989,7 @@ namespace HEI.Agent {
 				},
 				// The settings file's path only with developer mode on: the page shows no file names otherwise.
 				config = new {
-					folders = ScanScope.Roots(cfg), allDrives = cfg.ScanAllDrives, cfg.ExcludeExtensions, cfg.AiDevice, path = devMode.On ? AgentPaths.Config : null,
+					folders = ScanScope.Roots(cfg), allDrives = cfg.ScanAllDrives, cfg.ExcludeExtensions, cfg.AiDevice, path = devMode.On ? DemoMode.World?.ConfigPath ?? AgentPaths.Config : null,
 					cfg.KeepHistory, cfg.ScanSpeed, fullSpeedCores = cfg.ParallelismFor(true),
 						backgroundCpuPercent = Math.Round(cfg.BackgroundCpuCap(Environment.ProcessorCount)),
 						cfg.MoreMemory, moreMemoryBytes = HEI.Core.FFTools.FFmpegNative.HardwareVideoDecode.MoreMemoryBytes,
@@ -1100,10 +1102,10 @@ namespace HEI.Agent {
 		}
 
 		[System.Text.RegularExpressions.GeneratedRegex(@"^[a-z0-9-]+\.svg$")]
-		private static partial System.Text.RegularExpressions.Regex SetupArtName();
+		internal static partial System.Text.RegularExpressions.Regex SetupArtName();
 
 		/// <summary>A picture from wwwroot\setup; MSBuild names the resource with this OS's folder separator.</summary>
-		static string? SetupArt(string name) {
+		internal static string? SetupArt(string name) {
 			foreach (string sep in new[] { "/", "\\" }) {
 				using Stream? s = Assembly.GetExecutingAssembly().GetManifestResourceStream("wwwroot/setup" + sep + name);
 				if (s == null) continue;
@@ -1113,7 +1115,7 @@ namespace HEI.Agent {
 			return null;
 		}
 
-		static string Asset(string name) {
+		internal static string Asset(string name) {
 			using Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("wwwroot/" + name)
 				?? throw new FileNotFoundException(name);
 			using var r = new StreamReader(s);

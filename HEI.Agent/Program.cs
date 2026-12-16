@@ -35,6 +35,9 @@ if (StorePackage.IsPackaged) CoreUtils.UseStateFolder(Path.Combine(StorePackage.
 if (args.FirstOrDefault(a => a.StartsWith("heiward:", StringComparison.OrdinalIgnoreCase)) is string link)
 	args = link.TrimEnd('/').EndsWith("start", StringComparison.OrdinalIgnoreCase) ? new[] { "serve", "--no-browser" } : new[] { "open" };
 
+// HEIWARD_DEMO=1: Heiward's demo, its page on a made-up PC, and nothing else runs (DemoMode). Without it, nothing changes.
+if (DemoMode.Asked) return await DemoMode.RunAsync(args);
+
 var root = new RootCommand("hei — Heiward finds duplicate photos and videos, and stale developer files, and lists them for review");
 root.SetAction(async (_, ct) => {
 	// From the Store package's folder but without its identity, as its desktop shortcut starts it: the packaged

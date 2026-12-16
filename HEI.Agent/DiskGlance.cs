@@ -130,6 +130,8 @@ namespace HEI.Agent {
 		static string cachedKey = "";
 
 		public static long Of(IReadOnlyList<DriveCard> drives) {
+			// The demo (DemoMode, HEIWARD_DEMO=1): its made-up PC's Recycle Bin, never this one's.
+			if (DemoMode.World is { } demo) return demo.RecycleBinBytes;
 			var roots = drives.Where(d => d.Type == "fixed" && !d.OnRequest && d.TotalBytes > 0).Select(d => d.Root).ToList();
 			string key = string.Join("|", roots);
 			lock (Gate) {

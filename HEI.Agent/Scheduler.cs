@@ -308,6 +308,8 @@ namespace HEI.Agent {
 		/// </summary>
 		public static string? NextRun() {
 			if (DevBuild.Current) return null;
+			// The demo (DemoMode, HEIWARD_DEMO=1): its made-up PC's next scheduled scan: Task Scheduler isn't asked.
+			if (DemoMode.World is { } demo) return demo.NextRun(DateTime.UtcNow);
 			DateTime now = DateTime.UtcNow;
 			if (Kept(cachedQuery.At, cachedQuery.DueUtc, now)) return cachedQuery.Next;
 			string? next = null;

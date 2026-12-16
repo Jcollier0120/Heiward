@@ -72,6 +72,8 @@ namespace HEI.Agent {
 		/// <param name="lastRead">When a scan last read each root (<see cref="DriveScans.Load"/>); null: as saved.</param>
 		public static List<DriveCard> Drives(AgentConfig cfg, ScanIndex? index, List<ReportGroup> pending, bool? devBuild = null,
 			IReadOnlyDictionary<string, DateTime>? lastRead = null) {
+			// The demo (DemoMode, HEIWARD_DEMO=1): its made-up PC's drives, never this one's.
+			if (DemoMode.World is { } demo) return demo.Drives(cfg, index, pending);
 			bool dev = devBuild ?? DevBuild.Current;
 			lastRead ??= DriveScans.Load();
 			DateTime? ReadAt(string root) => LastRead(root, index, lastRead);
