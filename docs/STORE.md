@@ -28,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File HEI.Agent\store.ps1
 
 ## Partner Center
 
-Heiward is registered under the publisher **The Nexus**, with Store ID `9NX5K0L4CW3D` and package family `TheNexus.Heiward_mcanr0hfqkj1g`. The manifest's identity (**Product management > Product identity**) is filled in.
+Heiward is registered under the publisher **Jeremy Collier**, with Store ID `9NX5K0L4CW3D` and package family `TheNexus.Heiward_mcanr0hfqkj1g`. The manifest's identity (**Product management > Product identity**) is filled in. The account's publisher display name was **The Nexus** until December 2026: the reserved identity (`TheNexus.Heiward`, its `CN=` publisher and its package family) kept that name, but the manifest's `PublisherDisplayName` must be the account's current display name, or the Store refuses the package. The Apps & Features entry of the copy from GitHub names the same maker (`Installer.Publisher`), and a test keeps the two the same.
 
 ### Releasing
 

@@ -5,7 +5,9 @@
 
   Identity Name, Identity Publisher and PublisherDisplayName are Partner Center's, under Heiward's
   Product identity (Store ID 9NX5K0L4CW3D, package family TheNexus.Heiward_mcanr0hfqkj1g). The
-  Store refuses a package where they differ.
+  Store refuses a package where they differ. PublisherDisplayName is the account's publisher display
+  name, renamed from The Nexus in December 2026; the reserved identity kept its TheNexus name. The
+  Apps and Features entry of the copy from GitHub names the same maker (Installer.Publisher).
 -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
@@ -21,7 +23,7 @@
 
   <Properties>
     <DisplayName>Heiward</DisplayName>
-    <PublisherDisplayName>The Nexus</PublisherDisplayName>
+    <PublisherDisplayName>Jeremy Collier</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 

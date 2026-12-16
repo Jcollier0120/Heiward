@@ -42,6 +42,13 @@ namespace HEI.Agent {
 	static partial class Installer {
 		const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Heiward";
 		const string DisplayName = "Heiward";
+		/// <summary>
+		/// Heiward's maker as the Microsoft Store lists it, for the Apps &amp; Features entry: the Store manifest's
+		/// PublisherDisplayName (Store\AppxManifest.xml), which must be the Partner Center account's publisher display
+		/// name. Every install and update writes the entry again, so a copy already installed takes a new name when it
+		/// updates.
+		/// </summary>
+		internal const string Publisher = "Jeremy Collier";
 
 		public static string InstallDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Heiward");
 		public static string InstalledExe => Path.Combine(InstallDir, "hei.exe");
@@ -1232,7 +1239,7 @@ namespace HEI.Agent {
 			string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
 			key.SetValue("DisplayName", DisplayName);
 			key.SetValue("DisplayVersion", version);
-			key.SetValue("Publisher", "The Nexus"); // as the Microsoft Store lists it
+			key.SetValue("Publisher", Publisher); // as the Microsoft Store lists it
 			key.SetValue("DisplayIcon", InstalledExe);
 			key.SetValue("InstallLocation", InstallDir);
 			// Through conhost --headless, as its shortcuts and tasks: Settings > Apps uninstalls it without a console window.
