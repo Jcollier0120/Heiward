@@ -9,6 +9,7 @@ Each version of Heiward, newest first: what's new, what changed, and what to do 
 ### What changed
 
 - Heiward's pictures and walkthrough video now come from a demo PC made up for them, so they show no real person's drives, folders or photos. Heiward on your PC works exactly as before.
+- Small fixes and improvements.
 
 ### Before you update
 
