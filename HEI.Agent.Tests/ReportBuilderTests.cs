@@ -57,6 +57,13 @@ public sealed class ReportBuilderTests : IDisposable {
 			ColorLooks++;
 			return ColorsToKeeper.TryGetValue(a, out bool? x) ? x : ColorsToKeeper.TryGetValue(b, out bool? y) ? y : true;
 		}
+		/// <summary>A photo with something for the close look to go on, against the kept one (unset: it has).</summary>
+		public readonly Dictionary<string, bool?> TextureToKeeper = new(StringComparer.OrdinalIgnoreCase);
+		public int TextureLooks;
+		public bool? HasTexture(string a, string b) {
+			TextureLooks++;
+			return TextureToKeeper.TryGetValue(a, out bool? x) ? x : TextureToKeeper.TryGetValue(b, out bool? y) ? y : true;
+		}
 		/// <summary>A photo's sharpness against the kept one's (unset: as sharp).</summary>
 		public readonly Dictionary<string, bool?> DetailToKeeper = new(StringComparer.OrdinalIgnoreCase);
 		public int DetailLooks;
@@ -240,17 +247,71 @@ public sealed class ReportBuilderTests : IDisposable {
 	}
 
 	[Fact]
-	public void ColoursAreComparedForPlainCopiesOfPhotosAlone() {
-		// An identical file is the same bytes; a crop or an edit isn't a plain copy anyway; a video has no colour look.
+	public void ColoursAreComparedForPlainCopiesAlone() {
+		// An identical file is the same bytes; a crop or an edit isn't a plain copy anyway.
 		byte[] same = Bytes(8000, 1);
 		Single(Photo("p.jpg", 4032, 3024, same), Photo(@"backup\p.jpg", 4032, 3024, same));
 		ReportBuilder.Build(new[] {
 			Photo("q.jpg", 4032, 3024, Bytes(8000, 3)), Photo("q crop.jpg", 4032, 3024, Bytes(7000, 4), gray: 97.4f) }, fingerprints);
-		ReportBuilder.Build(new[] { Video("v.mp4", Bytes(9000, 5)), Video("v small.mp4", Bytes(4000, 6), gray: 99.9f) }, fingerprints);
+		byte[] video = Bytes(9000, 5);
+		Single(Video("v.mp4", video), Video(@"backup\v.mp4", video));
 		Assert.Equal(0, fingerprints.ColorLooks);
 
 		Single(Photo("r.jpg", 4032, 3024, Bytes(8000, 7)), Photo("r small.jpg", 1280, 960, Bytes(2000, 8), gray: 99.9f));
 		Assert.Equal(1, fingerprints.ColorLooks);
+		Single(Video("w.mp4", Bytes(9000, 9)), Video("w small.mp4", Bytes(4000, 10), gray: 99.9f));
+		Assert.Equal(2, fingerprints.ColorLooks);
+	}
+
+	[Theory]
+	[InlineData(false)] // a black-and-white or colour-graded copy: the same in gray, other colours
+	[InlineData(null)]  // colours that can't be compared
+	public void AVideoInOtherColours_StaysInTheSetAsAnEdit_NotPreChecked(bool? sameColors) {
+		// The same quality all round: the smallest file is kept.
+		var original = Video(@"Videos\party.mp4", Bytes(3000, 1));
+		var copy = Video(@"Videos\party copy.mp4", Bytes(5000, 2), gray: 99.9f);
+		var graded = Video(@"Videos\party graded.mp4", Bytes(7000, 3), gray: 99.8f);
+		fingerprints.ColorsToKeeper[graded.Path] = sameColors;
+		ReportGroup g = Single(original, copy, graded);
+		Assert.Equal(3, g.Items.Count); // the set is the same; only what's checked changed
+		Assert.EndsWith("party.mp4", g.KeepPath);
+		Assert.Equal("edited", Named(g, "party graded.mp4").Relation);
+		Assert.False(Named(g, "party graded.mp4").Suggested);
+		Assert.True(Named(g, "party copy.mp4").Suggested);
+		Assert.Equal(5000, g.ReclaimBytes);
+	}
+
+	[Theory]
+	[InlineData(false)] // two plain walls, fog, a blank page: nothing up close to tell them apart
+	[InlineData(null)]  // their texture can't be told
+	public void TwoPicturesTooEvenToTellApart_StayInTheSet_NotPreChecked(bool? texture) {
+		var wall = Photo("wall.jpg", 4032, 3024, Bytes(8000, 1));
+		var other = Photo("wall 2.jpg", 4032, 3024, Bytes(7000, 2), gray: 99.9f);
+		fingerprints.TextureToKeeper[other.Path] = texture;
+		ReportGroup g = Single(wall, other);
+		ReportItem item = Named(g, "wall 2.jpg");
+		Assert.Equal("variant", item.Relation);
+		Assert.False(item.Suggested);
+		Assert.Equal("similar", g.Kind);
+		Assert.Equal(0, g.ReclaimBytes);
+		Assert.Empty(AutoCleaner.Targets(g).Targets);
+	}
+
+	[Fact]
+	public void TextureIsAskedOfPlainCopiesOfPhotosAlone() {
+		// The same bytes are one picture however even; an edit isn't pre-checked anyway; a video's frames aren't looked at up close.
+		byte[] same = Bytes(8000, 1);
+		fingerprints.TextureToKeeper[Path.Combine(dir, @"backup\p.jpg")] = false;
+		ReportGroup identical = Single(Photo("p.jpg", 4032, 3024, same), Photo(@"backup\p.jpg", 4032, 3024, same));
+		Assert.Contains(identical.Items, i => i.Relation == "identical" && i.Suggested);
+		var bw = Photo("q bw.jpg", 4032, 3024, Bytes(7000, 4), gray: 99.9f);
+		fingerprints.ColorsToKeeper[bw.Path] = false;
+		Single(Photo("q.jpg", 4032, 3024, Bytes(8000, 3)), bw);
+		Single(Video("v.mp4", Bytes(9000, 5)), Video("v small.mp4", Bytes(4000, 6), gray: 99.9f));
+		Assert.Equal(0, fingerprints.TextureLooks);
+
+		Single(Photo("r.jpg", 4032, 3024, Bytes(8000, 7)), Photo("r small.jpg", 1280, 960, Bytes(2000, 8), gray: 99.9f));
+		Assert.Equal(1, fingerprints.TextureLooks);
 	}
 
 	[Theory]

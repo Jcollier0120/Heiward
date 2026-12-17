@@ -354,23 +354,55 @@ namespace HEI.Core.Utils {
 			long worst = 0;
 			foreach (long s in sums) worst = Math.Max(worst, s);
 			return worst / (9.0 * block * block);
+		}
 
-			// Each pixel's 3×3 sum (the edges repeat): separable, rows then columns.
-			static int[] Box3(byte[] g, int n) {
-				var rows = new int[g.Length];
-				for (int y = 0; y < n; y++)
-					for (int x = 0; x < n; x++) {
-						int i = y * n + x;
-						rows[i] = g[i] + g[x > 0 ? i - 1 : i] + g[x < n - 1 ? i + 1 : i];
-					}
-				var box = new int[g.Length];
-				for (int y = 0; y < n; y++)
-					for (int x = 0; x < n; x++) {
-						int i = y * n + x;
-						box[i] = rows[i] + rows[y > 0 ? i - n : i] + rows[y < n - 1 ? i + n : i];
-					}
-				return box;
+		/// <summary>
+		/// How much a <paramref name="side"/>×<paramref name="side"/> gray frame (side a multiple of 32) varies within its own
+		/// blocks, as <see cref="BlockDifference"/> softens and cuts it: the largest block's mean per-pixel distance (0–255)
+		/// from that block's mean. Two frames whose block means agree (their 32×32 frames match) differ up close by at most
+		/// both their textures together, block by block, however different they are: a picture with little of it (a plain
+		/// wall, plaster, fog, a blank page) can't be told from another one like it.
+		/// </summary>
+		public static double BlockTexture(byte[] img, int side) {
+			if (img.Length != side * side || side % Side != 0)
+				throw new ArgumentException($"Expected a {side}×{side} frame, a multiple of {Side} on a side.", nameof(side));
+			int[] a = Box3(img, side);
+			int block = side / Side;
+			var sums = new long[Side * Side];
+			for (int y = 0; y < side; y++) {
+				int row = y / block * Side;
+				for (int x = 0; x < side; x++)
+					sums[row + x / block] += a[y * side + x];
 			}
+			double pixels = block * block;
+			var deviations = new double[Side * Side];
+			for (int y = 0; y < side; y++) {
+				int row = y / block * Side;
+				for (int x = 0; x < side; x++) {
+					int c = row + x / block;
+					deviations[c] += Math.Abs(a[y * side + x] - sums[c] / pixels);
+				}
+			}
+			double worst = 0;
+			foreach (double d in deviations) worst = Math.Max(worst, d);
+			return worst / (9.0 * pixels);
+		}
+
+		/// <summary>Each pixel's 3×3 sum (the edges repeat): separable, rows then columns.</summary>
+		static int[] Box3(byte[] g, int n) {
+			var rows = new int[g.Length];
+			for (int y = 0; y < n; y++)
+				for (int x = 0; x < n; x++) {
+					int i = y * n + x;
+					rows[i] = g[i] + g[x > 0 ? i - 1 : i] + g[x < n - 1 ? i + 1 : i];
+				}
+			var box = new int[g.Length];
+			for (int y = 0; y < n; y++)
+				for (int x = 0; x < n; x++) {
+					int i = y * n + x;
+					box[i] = rows[i] + rows[y > 0 ? i - n : i] + rows[y < n - 1 ? i + n : i];
+				}
+			return box;
 		}
 
 		static readonly byte[] shuffle16 =

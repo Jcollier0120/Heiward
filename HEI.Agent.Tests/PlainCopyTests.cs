@@ -410,6 +410,91 @@ public sealed class PlainCopyTests : IDisposable {
 		Assert.False(new ScanFingerprints(null, withAi: false).SameDetail(a, b)); // decoded now
 	}
 
+	/// <summary>A plain wall: one tone under a faint grain of its own (<paramref name="seed"/>), RGB24 rows top-down.</summary>
+	static byte[] Wall(int seed) {
+		var rng = new Random(seed);
+		var px = new byte[W * H * 3];
+		for (int i = 0; i < W * H; i++) {
+			int grain = rng.Next(-4, 5);
+			(px[i * 3], px[i * 3 + 1], px[i * 3 + 2]) = ((byte)(205 + grain), (byte)(195 + grain), (byte)(180 + grain));
+		}
+		return px;
+	}
+
+	[Fact]
+	public void TwoPlainWalls_PassEveryLook_ButHaveNothingToTellThemApartBy() {
+		// Two different pictures, each of one tone: the gray frames, the cells, the close look, the colours and the sharpness
+		// all find them the same picture. Only their texture says there's nothing to go on.
+		string a = Save("wall.bmp", Wall(1)), b = Jpeg(Save("wall 2.bmp", Wall(2)), "wall 2.jpg", 1200);
+		var j = Judge(a, b);
+		Assert.True(PlainCopy(j), $"{j}");
+		var scan = new ScanFingerprints(null, withAi: false);
+		Assert.True(scan.SameUpClose(a, b));
+		Assert.True(scan.SameColors(a, b));
+		Assert.True(scan.SameDetail(a, b));
+		Assert.False(scan.HasTexture(a, b));
+		Assert.False(new ScanFingerprints(null, withAi: false).HasTexture(a, b)); // decoded now, not from a close look
+	}
+
+	[Fact]
+	public void OrdinaryPhotos_HaveTextureEnough() {
+		string scene = Save("original.bmp", Scene());
+		foreach (int side in new[] { 1200, 600, 300 })
+			Assert.True(new ScanFingerprints(null, withAi: false).HasTexture(scene, Jpeg(scene, $"copy-{side}.jpg", side)), $"{side}");
+		string detailed = SaveBig("detailed.bmp", Detailed());
+		Assert.True(new ScanFingerprints(null, withAi: false).HasTexture(detailed, Jpeg(detailed, "detailed.jpg", 1080)));
+	}
+
+	[Fact]
+	public void Texture_IsTheSpreadWithinEachBlock_NotItsBrightness() {
+		var flat = new byte[256 * 256];
+		Array.Fill(flat, (byte)128);
+		Assert.Equal(0, GrayBytesUtils.BlockTexture(flat, 256));
+		// Stripes 4 pixels wide and 40 apart, softened by the 3×3 box: an 8-pixel block at the edge, where the box repeats the
+		// edge's pixel, is 100, 100, 100, 113⅓, 126⅔, 140, 140, 126⅔: 15 from its mean on average.
+		var stripes = new byte[256 * 256];
+		for (int i = 0; i < stripes.Length; i++) stripes[i] = (byte)(i % 256 / 4 % 2 == 0 ? 100 : 140);
+		Assert.Equal(15, GrayBytesUtils.BlockTexture(stripes, 256), 6);
+		Assert.Equal(GrayBytesUtils.BlockTexture(stripes, 256), GrayBytesUtils.BlockTexture(stripes.Select(v => (byte)(v + 50)).ToArray(), 256));
+		Assert.Throws<ArgumentException>(() => GrayBytesUtils.BlockTexture(flat, 48));
+	}
+
+	[Fact]
+	public void TextureIsKeptWithTheCloseLook() {
+		string a = Save("a.bmp", Scene()), b = Jpeg(a, "b.jpg", 600);
+		int asked = 0;
+		var first = ReportBuilder.ContentHashes.Load();
+		Assert.False(first.HasTexture(a, b, () => { asked++; return true; })); // not looked at up close: nothing asked
+		Assert.True(first.UpClose(a, b, () => true));
+		Assert.False(first.HasTexture(b, a, () => { asked++; return false; }));
+		first.Save();
+		var again = ReportBuilder.ContentHashes.Load();
+		Assert.True(again.UpClose(a, b, () => throw new InvalidOperationException("looked at again")));
+		Assert.False(again.HasTexture(a, b, () => throw new InvalidOperationException("asked again")));
+		Assert.Equal(1, asked);
+	}
+
+	[Fact]
+	public void VideoColours_AreKeptForTheNextScan_UntilAFileChanges() {
+		string a = Path.Combine(dir, "v.mp4"), b = Path.Combine(dir, "v small.mp4");
+		File.WriteAllBytes(a, new byte[900]);
+		File.WriteAllBytes(b, new byte[400]);
+		int looks = 0;
+		var first = ReportBuilder.ContentHashes.Load();
+		Assert.False(first.VideoColors(a, b, () => { looks++; return false; }));
+		Assert.False(first.VideoColors(b, a, () => { looks++; return true; })); // either way round, once
+		Assert.False(first.UpClose(a, b, () => false)); // a close look of the same two is another answer
+		first.Save();
+		Assert.Equal(1, looks);
+
+		Assert.False(ReportBuilder.ContentHashes.Load().VideoColors(a, b, () => throw new InvalidOperationException("compared again")));
+		File.SetLastWriteTimeUtc(b, File.GetLastWriteTimeUtc(b).AddMinutes(5));
+		var changed = ReportBuilder.ContentHashes.Load();
+		Assert.True(changed.VideoColors(a, b, () => { looks++; return true; }));
+		Assert.Equal(2, looks);
+		Assert.False(changed.VideoColors(a, Path.Combine(dir, "gone.mp4"), () => true)); // can't be told: no plain copy
+	}
+
 	[Fact]
 	public void ACloseLookKeptBeforeSharpnessWasCompared_HasItComparedOnce() {
 		// looks.json from before this check: the close look is kept, the sharpness is compared on the next scan, and kept.

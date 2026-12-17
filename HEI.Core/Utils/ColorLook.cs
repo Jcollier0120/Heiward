@@ -34,6 +34,38 @@ namespace HEI.Core.Utils {
 		/// <summary>The picture's <see cref="Side"/>×<see cref="Side"/> frame of 24-bit BGR, compared by <see cref="Difference(byte[], byte[], int)"/>; null when it can't be decoded.</summary>
 		internal static byte[]? Frame(string path) => WicImageDecoder.TryDecodeColor(path, Side, out byte[]? bgr) ? bgr : null;
 
+		/// <summary>The side a video's frames are compared at: the AI's frame, which FFmpeg decodes squashed and turned upright like the gray frames.</summary>
+		internal const int VideoSide = AI.OnnxEmbedder.InputSide;
+
+		/// <summary>
+		/// A video's frames at <paramref name="positionsSeconds"/> (the gray frames' positions), each <see cref="VideoSide"/>×<see
+		/// cref="VideoSide"/> of 24-bit BGR, decoded on the processor; null for a frame that can't be decoded.
+		/// </summary>
+		internal static byte[]?[] VideoFrames(string path, IReadOnlyList<double> positionsSeconds) {
+			var frames = new byte[]?[positionsSeconds.Count];
+			for (int i = 0; i < frames.Length; i++) {
+				byte[]? rgb = FFTools.FfmpegEngine.GetThumbnail(new FFTools.FfmpegSettings {
+					File = path, Position = TimeSpan.FromSeconds(positionsSeconds[i]), Rgb224 = true, SoftwareDecodeOnly = true,
+				}, extendedLogging: false);
+				if (rgb == null || rgb.Length != VideoSide * VideoSide * 3) continue;
+				for (int o = 0; o < rgb.Length; o += 3) (rgb[o], rgb[o + 2]) = (rgb[o + 2], rgb[o]); // RGB to BGR
+				frames[i] = rgb;
+			}
+			return frames;
+		}
+
+		/// <summary>
+		/// Two videos' colours (<see cref="VideoFrames"/> at the same positions): the largest <see cref="Difference(byte[], byte[], int)"/>
+		/// of the positions both have a frame at; null when there's none.
+		/// </summary>
+		internal static double? VideoDifference(IReadOnlyList<byte[]?> a, IReadOnlyList<byte[]?> b) {
+			double? worst = null;
+			for (int i = 0; i < Math.Min(a.Count, b.Count); i++)
+				if (a[i] is { } fa && b[i] is { } fb)
+					worst = Math.Max(worst ?? 0, Difference(fa, fb, VideoSide));
+			return worst;
+		}
+
 		/// <summary>
 		/// The largest colour difference (0–255) of any cell of two <paramref name="side"/>×<paramref name="side"/> frames of
 		/// 24-bit BGR: how far the cell's average blue-minus-gray or red-minus-gray moved, whichever moved more. Brightness
