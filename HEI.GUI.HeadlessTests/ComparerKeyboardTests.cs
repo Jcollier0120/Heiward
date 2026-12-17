@@ -63,8 +63,11 @@ public class ComparerKeyboardTests {
 		var comparer = new ThumbnailComparer(items);
 		var vm = (ThumbnailComparerVM)comparer.DataContext!;
 		comparer.Show();
-		HeadlessUi.Pump();
 		try {
+			// The culling keys act on the comparer's pair, which it has once its thumbnails have loaded: here, found missing,
+			// after their retries on the thread pool. A key pressed before that does nothing, and on a busy PC (the full run,
+			// with the other test assemblies beside it) a fixed number of pumps can be over first.
+			HeadlessUi.PumpUntil(() => !vm.IsLoadingThumbnails && vm.PairInfoText.Length > 0, "the comparer to show its pair");
 			vm.HighlightDifferences = true;
 			vm.DiffSensitivity = 0.5;
 			HeadlessUi.Pump();
