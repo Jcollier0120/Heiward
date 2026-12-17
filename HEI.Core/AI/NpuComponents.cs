@@ -102,6 +102,31 @@ namespace HEI.Core.AI {
 		public static string NpuName => Pack?.DisplayName ?? "NPU";
 		/// <summary>The pack for download messages: what it is and roughly how big.</summary>
 		public static string PackDescription => Pack?.Description ?? "";
+		/// <summary>
+		/// The vendor's own terms this PC's pack comes under ("Qualcomm AI Stack License"), named before the pack downloads;
+		/// null where there are none.
+		/// </summary>
+		public static string? PackLicenseName => Pack?.LicenseName;
+
+		static Task<byte[]?>? packLicense;
+		/// <summary>
+		/// Those terms' text, a PDF (<see cref="PackLicenseName"/>): the copy kept with the pack, else read out of the package
+		/// once, without downloading the rest; null where there are none. A read that failed is tried again next time.
+		/// </summary>
+		public static async Task<byte[]?> PackLicenseAsync(CancellationToken token) {
+			if (Pack is not { LicenseName: not null } pack) return null;
+			Task<byte[]?> read = packLicense ??= ReadAsync();
+			try { return await read.WaitAsync(token); }
+			catch when (read.IsFaulted || read.IsCanceled) {
+				Interlocked.CompareExchange(ref packLicense, null, read);
+				throw;
+			}
+
+			async Task<byte[]?> ReadAsync() {
+				using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(1) };
+				return await pack.LicenseAsync(http, CancellationToken.None);
+			}
+		}
 		/// <summary>Cache key of NPU embeddings: they are FP16/BF16 DINOv2, not VDF's int8 model, so they get their own sidecars.</summary>
 		public static string ModelKey => Pack?.ModelKey ?? QnnPack.QnnModelKey;
 		/// <summary>The pack's folders under {ai} (to copy one another copy already has), and a file that shows it's all there.</summary>
@@ -313,6 +338,13 @@ namespace HEI.Core.AI {
 		/// <summary>Which of the plugin's devices count: its NPU.</summary>
 		public virtual bool Accepts(OrtHardwareDeviceType type) => type == OrtHardwareDeviceType.NPU;
 		public abstract Task DownloadAsync(HttpClient http, IProgress<AiDownloadProgress>? progress, CancellationToken token);
+		/// <summary>
+		/// The vendor's own terms the pack comes under, beyond the open-source licenses the notices name, which setup names before
+		/// it downloads the pack; null where there are none.
+		/// </summary>
+		public virtual string? LicenseName => null;
+		/// <summary>Those terms' text (<see cref="LicenseName"/>), as the pack carries it: a PDF; null where there are none.</summary>
+		public virtual Task<byte[]?> LicenseAsync(HttpClient http, CancellationToken token) => Task.FromResult<byte[]?>(null);
 
 		protected static string Ai(string relative) => Path.Combine(AiComponents.AiFolder, relative);
 	}
@@ -398,6 +430,29 @@ namespace HEI.Core.AI {
 
 		public override Task DownloadAsync(HttpClient http, IProgress<AiDownloadProgress>? progress, CancellationToken token) =>
 			NpuComponents.ExtractFromNuGetAsync(http, PackageUrl, PackageSha256, $"Qualcomm QNN {PackageVersion}", QnnFolder, Keep, progress, token);
+
+		/// <summary>Qualcomm's terms for the HTP libraries, which count as accepted by downloading or using them.</summary>
+		public const string AiStackLicense = "Qualcomm AI Stack License";
+		const string LicenseEntry = "Qualcomm_LICENSE.pdf";
+		/// <summary>Larger than any license: the package's PDF is 147,577 bytes.</summary>
+		const long LicenseMaxBytes = 4 * 1024 * 1024;
+		/// <summary>The PDF in the pinned package (read out of it on 2026-12-17): one read on its own is checked against it.</summary>
+		internal const string LicenseSha256 = "EC1DCCFDCBA5C6E64126E84199B8362BF4999107BFA567EBE831DBB4C461692B";
+
+		public override string? LicenseName => AiStackLicense;
+
+		/// <summary>
+		/// The copy kept beside the pack once it's downloaded (<see cref="NoticeFiles"/>); before that, the one in the pinned
+		/// package on nuget.org, read out of it on its own (Qualcomm publishes it nowhere else): setup links it before it downloads.
+		/// </summary>
+		public override async Task<byte[]?> LicenseAsync(HttpClient http, CancellationToken token) {
+			string kept = Path.Combine(QnnFolder, NoticeFiles[LicenseEntry]);
+			if (File.Exists(kept)) return await File.ReadAllBytesAsync(kept, token);
+			byte[]? pdf = await HttpRangeStream.ReadZipEntry(http, new Uri(PackageUrl), LicenseEntry, LicenseMaxBytes, token);
+			if (pdf != null && !Convert.ToHexString(SHA256.HashData(pdf)).Equals(LicenseSha256, StringComparison.OrdinalIgnoreCase))
+				throw new IOException($"{AiStackLicense} read from the package failed the integrity check.");
+			return pdf;
+		}
 	}
 
 	/// <summary>

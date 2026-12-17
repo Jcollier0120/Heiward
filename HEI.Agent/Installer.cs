@@ -888,6 +888,9 @@ namespace HEI.Agent {
 			}
 
 			if (NpuComponents.IsSupportedPlatform && !NpuComponents.IsInstalled) {
+				// The vendor's own terms, named before the pack comes: downloading or using Qualcomm's libraries accepts them.
+				if (NpuComponents.PackLicenseName is string license)
+					Console.WriteLine($"  {PackLicenseWords(NpuComponents.NpuName, license)} Its text is kept beside them, in {Path.Combine(AiComponents.AiFolder, NpuComponents.PackFolders[0])}.");
 				// The pack carries no version marker, so a copy has to run the model on the NPU, in its own process: that is
 				// the NPU's check too when the plugin ends the process (NpuCheck).
 				if (await ComponentReuse.TryCopyAsync(ComponentReuse.NpuPack, sources, CoreUtils.StateFolder,
@@ -901,6 +904,10 @@ namespace HEI.Agent {
 		}
 
 		static string Capital(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
+
+		/// <summary>The NPU pack's own terms, as the console setup names them before it downloads the pack.</summary>
+		internal static string PackLicenseWords(string npuName, string license) =>
+			$"The {npuName} pack's libraries come under their maker's own terms, the {license}: downloading and using them accepts it.";
 
 		/// <summary>
 		/// Smart App Control on (1), or in evaluation (2), when Windows may turn it on at any time: it blocks a program or

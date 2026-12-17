@@ -109,6 +109,9 @@ namespace HEI.Agent {
 					npu,
 					npuName = NpuComponents.NpuName,
 					npuHardware = npu ? HardwareName(NpuHardware.Name) : "",
+					// The NPU pack's own terms (Qualcomm's), named before the install downloads it, which it does whichever device is
+					// chosen: the page links their text (/npu-license.pdf).
+					npuLicense = npu ? NpuComponents.PackLicenseName : null,
 					// An NPU this version can't use yet, named so the page can say why the AI runs elsewhere.
 					unsupportedNpu = ask && !npu && NpuHardware.Vendor != NpuVendor.None ? HardwareName(NpuHardware.Name) : "",
 					// Only the Store version replaces a copy from GitHub: the GitHub exe's own setup is that copy. Never Castellan's.

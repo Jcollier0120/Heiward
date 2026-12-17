@@ -19,6 +19,7 @@ using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using HEI.Core.AI;
 using HEI.Core.Utils;
 
 namespace HEI.Agent {
@@ -172,6 +173,22 @@ namespace HEI.Agent {
 			// About's links: the GNU AGPL's full text and the third-party notices, as this hei.exe carries them (LicenseTexts).
 			app.MapGet("/license.txt", () => Results.Bytes(LicenseTexts.Read(LicenseTexts.License), "text/plain; charset=utf-8"));
 			app.MapGet("/third-party-notices.txt", () => Results.Bytes(LicenseTexts.Read(LicenseTexts.Notices), "text/plain; charset=utf-8"));
+			// The NPU pack's own terms (Qualcomm's AI Stack License), which setup names before it downloads the pack: the PDF the
+			// pack carries, kept with it, or read out of the package on its own before then (NpuComponents.PackLicenseAsync).
+			app.MapGet("/npu-license.pdf", async (HttpContext ctx) => {
+				byte[]? pdf;
+				try { pdf = await NpuComponents.PackLicenseAsync(ctx.RequestAborted); }
+				catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException or TaskCanceledException && !ctx.RequestAborted.IsCancellationRequested) {
+					AgentPaths.AppendLog($"npu license: couldn't be read: {e.Message}");
+					return Results.Text($"The {NpuComponents.PackLicenseName}'s text couldn't be fetched just now ({e.Message}). " +
+						"Try again in a moment; once the NPU pack is downloaded, its copy is kept with it.", "text/plain; charset=utf-8", statusCode: 502);
+				}
+				if (pdf == null) return Results.NotFound();
+				ctx.Response.Headers.CacheControl = "no-cache";
+				ctx.Response.Headers.XContentTypeOptions = "nosniff";
+				ctx.Response.Headers.ContentDisposition = $"inline; filename=\"{NpuComponents.PackLicenseName}.pdf\"";
+				return Results.Bytes(pdf, "application/pdf");
+			});
 			app.MapGet("/api/ping", () => Results.Json(Ping(cfg)));
 			// The manor's disk measurement: the drives' free space as Windows gives it now, and the big tool caches from the
 			// last daily reading (DiskWatch), never measured for a request. Read-only, and like every GET here, for this PC only: the Host check
