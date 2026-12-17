@@ -834,6 +834,7 @@
 	"Comparer.NotAMatch": "不是重复项",
 	"Comparer.CheckedMessage": "已勾选：{0}",
 	"Comparer.NoMoreGroups": "没有更多组——完成。",
+	"Comparer.StillLoading": "缩略图仍在加载——请稍后再试。",
 	"Comparer.HintFrame": "帧",
 	"Comparer.HintZoom": "缩放",
 	"Comparer.HintNextPair": "下一对",

@@ -834,6 +834,7 @@
 	"Comparer.NotAMatch": "Kein Duplikat",
 	"Comparer.CheckedMessage": "Markiert: {0}",
 	"Comparer.NoMoreGroups": "Keine weiteren Gruppen – fertig.",
+	"Comparer.StillLoading": "Die Thumbnails werden noch geladen – gleich noch einmal versuchen.",
 	"Comparer.HintFrame": "Frame",
 	"Comparer.HintZoom": "Zoom",
 	"Comparer.HintNextPair": "nächstes Paar",

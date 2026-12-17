@@ -834,6 +834,7 @@
 	"Comparer.NotAMatch": "중복 아님",
 	"Comparer.CheckedMessage": "선택됨: {0}",
 	"Comparer.NoMoreGroups": "더 이상 그룹이 없습니다 — 완료.",
+	"Comparer.StillLoading": "썸네일을 아직 불러오는 중입니다 — 잠시 후 다시 시도하세요.",
 	"Comparer.HintFrame": "프레임",
 	"Comparer.HintZoom": "확대",
 	"Comparer.HintNextPair": "다음 쌍",
