@@ -36,7 +36,7 @@ public sealed class DevDrivesShutdownTests {
 	static readonly DateTime Now = new(2026, 12, 14, 12, 0, 0, DateTimeKind.Utc);
 	static string Script => System.Text.Encoding.UTF8.GetString(DevDrives.Resource("compact.ps1")).ReplaceLineEndings("\n");
 
-	static string? WindowsPowerShell() {
+	internal static string? WindowsPowerShell() {
 		string ps = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
 		return File.Exists(ps) ? ps : null;
 	}
@@ -45,7 +45,7 @@ public sealed class DevDrivesShutdownTests {
 	/// Runs <paramref name="steps"/> in Windows PowerShell with compact.ps1's functions <paramref name="wanted"/> loaded from
 	/// the shipped script, its folder <paramref name="dir"/> (which holds the job's files); each line it writes, in order.
 	/// </summary>
-	static string[] RunSteps(string dir, string[] wanted, string steps) {
+	internal static string[] RunSteps(string dir, string[] wanted, string steps) {
 		string harness = $$"""
 			$ErrorActionPreference = 'Stop'
 			$Mode = 'Test'
@@ -76,14 +76,14 @@ public sealed class DevDrivesShutdownTests {
 	}
 
 	/// <summary>A scratch folder holding the job's files as Heiward writes them.</summary>
-	static string JobFolder() {
+	internal static string JobFolder() {
 		string dir = Path.Combine(Path.GetTempPath(), "hei-shutdown-" + Guid.NewGuid().ToString("N"));
 		Directory.CreateDirectory(dir);
 		foreach (string name in new[] { "VhdNative.cs", "service.cs", "compact.ps1" }) File.WriteAllBytes(Path.Combine(dir, name), DevDrives.Resource(name));
 		return dir;
 	}
 
-	static void Remove(string dir) { try { Directory.Delete(dir, true); } catch { } }
+	internal static void Remove(string dir) { try { Directory.Delete(dir, true); } catch { } }
 
 	static readonly string[] BuildFunctions = ["Now", "Iso", "Log", "Same", "Native-Dll", "Load-Native", "Build"];
 
@@ -247,10 +247,14 @@ public sealed class DevDrivesShutdownTests {
 	[Fact]
 	public void OnlyThisJob_RunsAfterSignOut_AndAnOlderOneIsOfferedIt() {
 		var plan = new DevDrivesPlan { Disks = [@"C:\Dev Data.vhdx"] };
-		Assert.Equal(5, DevDrives.JobVersion);
+		Assert.Equal(6, DevDrives.JobVersion);
 		Assert.True(Look(null).AfterSignOut);
-		Assert.True(Look(plan, installed: 5).AfterSignOut);
-		Assert.False(Look(plan, installed: 5).UpdateReady);
+		Assert.True(Look(plan, installed: 6).AfterSignOut);
+		Assert.False(Look(plan, installed: 6).UpdateReady);
+		// Version 5 waited a fixed 3 days between runs, and knows nothing of the card's choice: it's offered 6.
+		Assert.True(Look(plan, installed: 5).UpdateReady);
+		Assert.True(Look(plan, installed: 5).AfterSignOut && Look(plan, installed: 5).Measures);
+		Assert.False(Look(plan, installed: 5).FollowsChoice);
 		// Version 4 measures, but its steps compacted their disks unmeasured, so it never trimmed whole blocks: it's offered 5.
 		Assert.True(Look(plan, installed: 4).UpdateReady);
 		Assert.True(Look(plan, installed: 4).Measures);
@@ -315,7 +319,8 @@ public sealed class DevDrivesShutdownTests {
 		Assert.Contains("'Next: at ' + when + ', ' + about + bytes(d.armedBytes || d.worthBytes) + '. ' + devDrivesArmedNote(d)", card);
 		// Ahead of turning it on, too: how much longer (a few minutes, until it has measured).
 		Assert.Contains("'wins it back at ' + when + ', once you\\'ve signed out: that takes ' + devDrivesLonger(d) + ' longer, and while each Dev Drive is compacted and put back where it was, the screen says which one and about how long it takes. '", card);
-		Assert.Contains("(d.afterSignOut ? '' : 'it runs as Windows shuts down or restarts, once you\\'ve signed out, so signing in quickly can\\'t stop it; and ')", card);
+		Assert.Contains("'A newer job comes with this Heiward: ' + devDrivesNewer(d) + '. '", card);
+		Assert.Contains("if (!d.afterSignOut) newer.push('it runs as Windows shuts down or restarts, once you\\'ve signed out, so signing in quickly can\\'t stop it');", ThePage.Function(page, "devDrivesNewer"));
 		foreach (string words in new[] { "sign-in screen", "Wait a minute", "minute or two" })
 			Assert.DoesNotContain(words, card + ThePage.Function(page, "devDrivesArmedNote"));
 	}

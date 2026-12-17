@@ -462,8 +462,14 @@ var devDrivesArm = new Option<bool>("--arm") { Description = "Ask the job to get
 var devDrivesUpdate = new Option<bool>("--update") { Description = "Put this Heiward's job in place of an older one turned on here, as administrator, keeping the drives you said yes to." };
 var devDrivesUser = new Option<string[]>("--user") { Description = "With --on: the account (SID) that may start the job's Get ready task. This account's when left out.", AllowMultipleArgumentsPerToken = false };
 var devDrivesDisk = new Option<string[]>("--disk") { Description = "With --on: a virtual disk's file the job may compact (attached now). Every one worth it when left out." };
-var devDrivesCmd = new Command("devdrives", "Dev Drives: what their files hold beyond what they use, and the job that wins it back at a restart or shutdown.") { devDrivesOn, devDrivesOff, devDrivesArm, devDrivesUpdate, devDrivesUser, devDrivesDisk };
+var devDrivesEvery = new Option<string>("--every") { Description = "How often the job turned on here wins back space, as administrator: 0 whenever enough can come back (the default), 1 to 7 at most every so many days, or off (it stays set up, and doesn't run)." };
+var devDrivesCmd = new Command("devdrives", "Dev Drives: what their files hold beyond what they use, and the job that wins it back at a restart or shutdown.") { devDrivesOn, devDrivesOff, devDrivesArm, devDrivesUpdate, devDrivesEvery, devDrivesUser, devDrivesDisk };
 devDrivesCmd.SetAction(async (r, ct) => {
+	if (r.GetValue(devDrivesEvery) is { } every) {
+		int rc = DevDrives.SetEvery(every, Console.WriteLine);
+		AgentPaths.AppendLog($"Dev Drives: chose how often ({every}), as administrator: {(rc == 0 ? "done" : "failed")}");
+		return rc;
+	}
 	if (r.GetValue(devDrivesOn)) {
 		string[] users = r.GetValue(devDrivesUser) is { Length: > 0 } u ? u : System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value is { } me ? [me] : [];
 		int rc = DevDrives.TurnOn(r.GetValue(devDrivesDisk) ?? [], users, Console.WriteLine);
@@ -502,12 +508,15 @@ devDrivesCmd.SetAction(async (r, ct) => {
 		: look.Armed ? $"The job is on, and wins back {about} {Format.Bytes(look.State?.ArmedBytes ?? worth)} at the next restart{(look.AtShutdown ? " or shutdown" : "")}" +
 			(look.AfterSignOut ? $", once you've signed out: {longer}, and the screen says which Dev Drive it's on and about how long that takes." : ". Until you update it, it runs as Windows starts, and signing in stops it.") +
 			(look.FastStartupPaused ? " Fast Startup is paused until then." : "")
-		: look.WaitsUntilUtc is { } until ? $"The job is on; it ran lately, and waits until {until.ToLocalTime():g}."
+		: look.Off ? "The job is set up, and turned off: it doesn't win back space until you choose how often (hei devdrives --every 0, or 1 to 7)."
+		: look.WaitsUntilUtc is { } until ? (look.WaitsAfterMiss ? "The job is on; the last run didn't work, so it waits" : "The job is on; it ran lately, and waits") + $" until {until.ToLocalTime():g}."
 		: worth > 0 ? $"The job is on: it arms the next restart{(look.AtShutdown ? " or shutdown" : "")} within the hour ({about} {Format.Bytes(worth)} can come back)."
 		: look.Unmeasured ? "The job is on, and measures within the hour how much can come back."
 		: "The job is on, and there's not enough to win back now.");
 	if (look.UpdateReady) Console.WriteLine("A newer job comes with this Heiward: " + (look.AfterSignOut ? "" : "it runs as Windows shuts down or restarts, once you've signed out, so signing in quickly can't stop it; and ") +
 		"it measures how much can really come back, and goes by that (hei devdrives --update).");
+	if (look.Plan != null && !look.Off)
+		Console.WriteLine($"It wins back space {(look.EveryDays == 0 ? "whenever enough can come back" : look.EveryDays == 1 ? "at most once a day" : $"at most every {look.EveryDays} days")} (hei devdrives --every).");
 	if (look.LastRun is { } last)
 		Console.WriteLine($"Last run {last.EndedUtc?.ToLocalTime():g}: {last.Outcome}, {Format.Bytes(last.WonBytes)} won back in {last.Seconds:0.#} s{(last.Why.Length > 0 ? " (" + last.Why + ")" : "")}.");
 	return 0;

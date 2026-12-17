@@ -1394,15 +1394,16 @@ function renderDevDrives(d) {
   const when = devDrivesWhen(d);
 
   if (d.pending) {
-    parts.push(el('p', 'small', (d.pending === 'update' ? 'Updating it' : 'Turning it ' + d.pending) + ': Windows asks for your permission first.'));
+    parts.push(el('p', 'small', devDrivesDoing(d.pending) + ': Windows asks for your permission first.'));
   } else if (!d.on) {
     if (d.worthBytes > 0) {
       const card = el('div', 'devdrives-card');
       card.append(el('div', 'devdrives-offer', 'Win back space from your Dev Drives at ' + when));
       card.append(el('p', 'small', 'Their files hold ' + bytes(d.worthBytes) + ' more than the drives use, and Windows never gives any of it back by itself. ' +
         'Only the parts of a file that hold no data at all can come back, and a drive spreads its data through its file, so often far less can. ' +
-        'Once you turn this on, Heiward measures how much, and whenever ' + bytes(d.thresholds.worthBytes) + ' or more can come back (at most every ' + d.thresholds.everyDays + ' days), ' +
+        'Once you turn this on, Heiward measures how much, and whenever ' + bytes(d.thresholds.worthBytes) + ' or more can come back, ' +
         'wins it back at ' + when + ', once you\'ve signed out: that takes ' + devDrivesLonger(d) + ' longer, and while each Dev Drive is compacted and put back where it was, the screen says which one and about how long it takes. ' +
+        'Once it\'s on, you can have it wait up to a week between runs, or turn it off. ' +
         (!d.atShutdown ? 'Use Restart, not Shut down. ' : d.fastStartup === 'on' ? 'Until then Heiward pauses Windows\' Fast Startup, so that one start is a little slower; it\'s back on after. ' : '') + told));
       const row = el('div', 'devdrives-actions');
       row.append(turn({ on: true }, 'Turn on', 'btn'), el('span', 'muted small', 'Windows asks once for permission.'));
@@ -1416,8 +1417,10 @@ function renderDevDrives(d) {
     // Measured (the job set up here measures what can come back): about that much; an older job's, at most that much.
     const about = d.measured ? 'about ' : 'up to ';
     if (d.running) st.append(el('li', null, 'Working on your Dev Drives now, or putting one back.'));
+    else if (d.off) st.append(el('li', 'muted', 'Off: Heiward doesn\'t win back space from your Dev Drives. It stays set up, so choosing how often below turns it back on.'));
     else if (d.armed) st.append(el('li', null, 'Next: at ' + when + ', ' + about + bytes(d.armedBytes || d.worthBytes) + '. ' + devDrivesArmedNote(d)));
-    else if (d.waitsUntilUtc) st.append(el('li', 'muted', 'Next: from ' + shortDate(d.waitsUntilUtc) + ', when enough can come back.'));
+    else if (d.waitsUntilUtc) st.append(el('li', 'muted', 'Next: from ' + shortDate(d.waitsUntilUtc) + ', when enough can come back' +
+      (d.waitsAfterMiss ? ': the last time didn\'t work, so it waits a while before trying again.' : '.')));
     else if (d.worthBytes > 0) st.append(el('li', null, 'Next: at a restart' + (d.atShutdown ? ' or shutdown' : '') + ' soon. Heiward gets it ready within the hour (' + about + bytes(d.worthBytes) + ').'));
     else if (d.measured && d.disks.some((x) => x.approved && x.winBytes == null)) st.append(el('li', 'muted', 'Next: Heiward measures within the hour how much can come back.'));
     else st.append(el('li', 'muted', 'Next: once ' + bytes(d.thresholds.worthBytes) + ' or more can come back. Heiward looks every day.'));
@@ -1432,15 +1435,19 @@ function renderDevDrives(d) {
     if (d.wonBytes > (r ? r.wonBytes : 0)) st.append(el('li', 'muted', bytes(d.wonBytes) + ' won back so far.'));
     // An older job, set up by an older Heiward: only an administrator can put this one's in its place.
     if (d.update && !d.running) {
-      const li = el('li', null, 'A newer job comes with this Heiward: ' +
-        (d.afterSignOut ? '' : 'it runs as Windows shuts down or restarts, once you\'ve signed out, so signing in quickly can\'t stop it; and ') +
-        'it measures how much can really come back, and goes by that. ');
+      const li = el('li', null, 'A newer job comes with this Heiward: ' + devDrivesNewer(d) + '. ');
       li.append(turn({ on: true, update: true }, 'Update it', 'link'), el('span', 'muted', ' Windows asks once for permission.'));
       st.append(li);
     }
     parts.push(st);
+    parts.push(devDrivesEvery(d, async (every, pick) => {
+      pick.disabled = true;
+      try { await post('/api/devdrives', { on: true, every }); showError(''); } catch (e) { showError(e.message); pick.disabled = false; pick.value = devDrivesChoice(d); return; }
+      refresh(true);
+    }));
+    // Off above keeps the job set up; Remove it takes it off this PC: its services, tasks and folder.
     const row = el('div', 'devdrives-actions');
-    row.append(el('span', 'muted small', told), turn({ on: false }, 'Turn off', 'link'));
+    row.append(el('span', 'muted small', told), turn({ on: false }, 'Remove it', 'link'));
     parts.push(row);
   }
   if (d.error) parts.push(el('p', 'warn-line small', d.error));
@@ -1458,6 +1465,51 @@ function devDrivesArmedNote(d) {
   if (d.afterSignOut) return 'It takes ' + devDrivesLonger(d) + ' longer than usual, and the screen says which Dev Drive it\'s on and about how long that takes: don\'t turn off your PC then.' + paused;
   if (!d.atShutdown) return 'Until you update it, it runs only as Windows starts after a restart, and signing in stops it.';
   return 'Until you update it, it runs as Windows starts, and signing in stops it.' + paused;
+}
+
+/** What the card's request is doing while Windows asks for permission: d.pending's "on", "off", "update" or "every". */
+function devDrivesDoing(pending) {
+  return { on: 'Turning it on', off: 'Removing it', update: 'Updating it', every: 'Changing how often it runs' }[pending] || 'Changing it';
+}
+
+/** What a newer job does that the older one set up here doesn't, for its Update it. */
+function devDrivesNewer(d) {
+  const newer = [];
+  if (!d.afterSignOut) newer.push('it runs as Windows shuts down or restarts, once you\'ve signed out, so signing in quickly can\'t stop it');
+  if (!d.measured) newer.push('it measures how much can really come back, and goes by that');
+  if (!d.followsChoice) newer.push('it wins back space whenever enough can come back, or as often as you choose below' + (d.everyDays > 0 ? ', where this one waits ' + d.everyDays + ' days after each run' : ''));
+  return newer.join('; and ');
+}
+
+/** The card's choice as the job has it now: "off", or the days it waits after a run ("0": whenever enough can come back). */
+function devDrivesChoice(d) {
+  return d.off ? 'off' : String(Math.min(7, Math.max(0, d.everyDays || 0)));
+}
+
+/**
+ * How often the job wins back space, once it's on (hei devdrives --every): whenever enough can come back (the default),
+ * at most once a day or every 2 to 7 days, or never: off, which keeps the job set up, so choosing again turns it back
+ * on. The plan is in Program Files, which only administrators can change, so Windows asks for permission; for an
+ * older job, choosing updates it too, so that it goes by the choice. Until then this shows what the older job does.
+ */
+function devDrivesEvery(d, choose) {
+  const row = el('div', 'devdrives-actions devdrives-every');
+  const wait = el('label', 'auto-wait');
+  const pick = el('select');
+  const choices = [['0', 'whenever enough can come back'], ['1', 'at most once a day']];
+  for (let n = 2; n <= 7; n++) choices.push([String(n), 'at most every ' + n + ' days']);
+  choices.push(['off', 'never (off)']);
+  for (const [value, name] of choices) {
+    const o = el('option', null, name);
+    o.value = value;
+    pick.append(o);
+  }
+  pick.value = devDrivesChoice(d);
+  pick.disabled = !!d.pending || !!d.running;
+  pick.addEventListener('change', () => choose(pick.value, pick));
+  wait.append(el('span', null, 'Wins back space'), pick);
+  row.append(wait, el('span', 'muted small', 'Windows asks once for permission' + (d.followsChoice ? '.' : ', and this updates the job too.')));
+  return row;
 }
 
 /** "a minute", "4 minutes": how much longer a shutdown or restart takes for a run (DevDrives.Minutes). */
