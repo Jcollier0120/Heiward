@@ -3,7 +3,7 @@
  * talk): made again whenever the page changes. Modelled on Manor's tools/demo-media.ts.
  *
  *   node tools/demo-media.ts [shots] [video] --out <folder> [--shots-out <folder>] [--video-out <folder>]
- *                            [--ffmpeg <ffmpeg.exe>] [--hei <hei.dll>] [--no-build] [--only <name>...]
+ *                            [--media <folder>] [--ffmpeg <ffmpeg.exe>] [--hei <hei.dll>] [--no-build] [--only <name>...]
  *
  * The page is Heiward's demo (HEIWARD_DEMO=1, HEI.Agent\Demo): a made-up PC, STUDY-PC, with nothing of this PC's
  * drives, folders, names or Dev Drives, and nothing run on it (no scan, no cleanup: every POST is refused). It and Edge
@@ -12,12 +12,23 @@
  * shots: each of SHOTS (the home page, a folder of copies, look-alikes, the Developer area), light and dark (<name>-light.png and <name>-dark.png), a WIDTH × HEIGHT window at SCALE times
  * the pixels (2400 × 1500).
  *
- * video: the walkthrough (tour, below), about 45 seconds: the home page, the Dev Drives card and what it wins back at
- * the next restart, the duplicates and a folder of copies to clean up, and the Developer area. Recorded from Edge's
+ * video: the walkthrough (tour, below), about 50 seconds: a trip's look-alike photos, the duplicates, the video copies
+ * on the USB drive (a family video backed up from the old laptop, and a film's 720p copy), a folder of phone backups to
+ * clean up, the Dev Drives card and what it wins back at the next restart, and the Developer area. Recorded from Edge's
  * screencast (VIDEO_W × VIDEO_H laid out, at VIDEO_SCALE times the pixels: 1920 × 1080) and made an H.264 MP4 by ffmpeg
  * (heiward-walkthrough.mp4, 30 frames a second, no sound, its index at the front so it starts at once on a site), with
  * its poster, a frame of its opening (heiward-walkthrough.jpg). A pointer drawn in the page shows where each click lands;
  * nothing else is drawn on the page. ffmpeg needs an H.264 encoder: libx264, or Media Foundation's h264_mf.
+ *
+ * --media: real pictures for the sets' thumbnails in place of the drawn ones (PICTURES, below; HEIWARD_DEMO_PICTURES),
+ * made by ffmpeg from a folder of freely licensed files, none of them anyone's own:
+ *   - the CC0 photos of HEI.Benchmarks/Lookalike/commons-set.json that PICTURES names, as <series>-<shot>.jpg (as
+ *     make-edits.py's originals folder has them; Wikimedia Commons' 1280-pixel copies are enough);
+ *   - movie.<ext>: Big Buck Bunny's trailer (https://commons.wikimedia.org/wiki/File:Big_Buck_Bunny_Trailer_1080p.ogv,
+ *     (c) Blender Foundation, www.bigbuckbunny.org, CC BY 3.0: a page that shows its frames credits it);
+ *   - home.<ext>: waves on a beach (https://commons.wikimedia.org/wiki/File:Sunny_waves_at_Cattle_Point_(40789227201).webm,
+ *     public domain).
+ * Without it, every thumbnail is the picture Heiward's art draws.
  *
  * Neither named: both. --only takes shots' names. hei: HEI.Agent built in Release (dotnet build) and run with dotnet,
  * unless --hei names a hei.dll (or hei.exe), or --no-build uses the last build. Needs Microsoft Edge, Node 22.4 or later
@@ -47,7 +58,41 @@ const VIDEO = 'heiward-walkthrough';
 /** The made-up PC's folder of phone backups, with the most copies to clean up. */
 const BACKUP_2024 = 'C:\\Users\\alex\\Pictures\\Phone backup\\2024';
 /** Its trip photos, with look-alikes: shots taken moments apart, which the AI model finds. */
-const JAPAN = 'D:\\Photos\\2024\\Japan';
+const TRIP = 'D:\\Photos\\2024\\Germany';
+
+/**
+ * The real pictures (--media): each picture the demo asks for (HEI.Agent/Demo/DemoWorld.cs names them), from which of
+ * the folder's files, and how: a frame `at` seconds into a video, an ffmpeg filter (an edit, a crop, a mirror image).
+ * A trip's look-alikes are shots of one moment from one photographer, and where a series has only two, a crop of one;
+ * an edit is the photo warmer; the plain copies' photos are the rest, and mirror images of the trip's for more.
+ */
+const CROP = 'crop=iw*0.78:ih*0.78';
+const WARM = 'colorbalance=rs=0.16:gs=0.03:bs=-0.16:rm=0.1:bm=-0.1';
+/** A phone's 4:3 (or 3:4, held upright) from the middle of a wider picture: as the copies' sizes say. */
+const PHONE = "crop=w='if(gte(iw,ih),min(iw,ih*4/3),min(iw,ih*3/4))':h='if(gte(iw,ih),min(ih,iw*3/4),min(ih,iw*4/3))'";
+export const PICTURES: Record<string, { from: string; at?: number; vf?: string }> = {
+  'trip-1-1': { from: 's074-1' }, 'trip-1-2': { from: 's074-2' }, 'trip-1-3': { from: 's074-2', vf: CROP },
+  'trip-2-1': { from: 's039-1' }, 'trip-2-2': { from: 's039-2' }, 'trip-2-3': { from: 's039-2', vf: CROP },
+  'trip-3-1': { from: 's021-1' }, 'trip-3-2': { from: 's021-2' }, 'trip-3-3': { from: 's021-3' },
+  'trip-4-1': { from: 's030-1' }, 'trip-4-2': { from: 's030-2' }, 'trip-4-3': { from: 's030-3' },
+  'trip-5-1': { from: 's026-1' }, 'trip-5-2': { from: 's026-2' }, 'trip-5-3': { from: 's026-1', vf: CROP },
+  'trip-6-1': { from: 's079-1' }, 'trip-6-2': { from: 's079-2' }, 'trip-6-3': { from: 's079-2', vf: CROP },
+  'edit-1-1': { from: 's012-3', vf: PHONE }, 'edit-1-2': { from: 's012-3', vf: `${PHONE},${WARM}` },
+  'edit-2-1': { from: 's121-1', vf: PHONE }, 'edit-2-2': { from: 's121-1', vf: `${PHONE},${WARM}` },
+  'moment-1': { from: 's081-1' }, 'moment-2': { from: 's081-2' },
+  ...Object.fromEntries([
+    { from: 's057-2' }, { from: 's012-1' }, { from: 's097-1' }, { from: 's039-3' }, { from: 's057-3' }, { from: 's012-2' },
+    { from: 's097-3' }, { from: 's057-1' }, { from: 's097-2' }, { from: 's021-1', vf: 'hflip' }, { from: 's030-3', vf: 'hflip' },
+    { from: 's074-1', vf: `hflip,${CROP}` }, { from: 's081-2', vf: 'hflip' }, { from: 's026-2', vf: 'hflip' },
+    { from: 's079-1', vf: 'hflip' }, { from: 's030-1', vf: `hflip,${CROP}` }, { from: 's021-3', vf: `hflip,${CROP}` }, { from: 's121-2' },
+  ].map((p, i) => [`photo-${i + 1}`, { ...p, vf: [p.vf, PHONE].filter(Boolean).join(',') }])),
+  movie: { from: 'movie', at: 16.5 },
+  'home-1': { from: 'home', at: 0.5 }, 'home-2': { from: 'home', at: 5.5, vf: 'hflip' }, 'home-3': { from: 'home', at: 9.5, vf: CROP },
+  'home-4': { from: 'home', at: 15.3 },
+};
+
+/** The thumbnails' size: as big as the review page shows them, at the windows' scale. */
+const THUMB = 480;
 
 /** A picture: where the page opens, the home tab it shows, when it's ready, and how far down it's scrolled. */
 interface Shot {
@@ -76,7 +121,7 @@ export const SHOTS: Shot[] = [
   // A folder of phone backups: copies of the Camera Roll, checked to clean up, the originals kept.
   { name: 'heiward-duplicates', hash: '#/f/' + encodeURIComponent(BACKUP_2024), ready: THUMBS_READY },
   // Look-alikes: shots taken moments apart, found by the AI model on the NPU, kept until you choose.
-  { name: 'heiward-look-alikes', hash: '#/f/' + encodeURIComponent(JAPAN), ready: THUMBS_READY },
+  { name: 'heiward-look-alikes', hash: '#/f/' + encodeURIComponent(TRIP), ready: THUMBS_READY },
   // The Developer area: the repositories, their pull requests, and what the tools recreate.
   { name: 'heiward-developer', hash: '#/dev', ready: "/garden-planner/.test(document.body.innerText) && /Ready to merge/.test(document.body.innerText)" },
 ];
@@ -84,13 +129,14 @@ export const SHOTS: Shot[] = [
 // ————— Arguments —————
 
 const args = process.argv.slice(2);
-const VALUED = ['--out', '--shots-out', '--video-out', '--ffmpeg', '--only', '--hei'];
+const VALUED = ['--out', '--shots-out', '--video-out', '--media', '--ffmpeg', '--only', '--hei'];
 const flag = (name: string) => args.flatMap((a, i) => (a === name && args[i + 1] ? [args[i + 1]] : []));
 const words = args.filter((a, i) => !a.startsWith('--') && !VALUED.includes(args[i - 1]));
 const out = flag('--out')[0];
 const shotsOut = flag('--shots-out')[0] ?? out;
 const videoOut = flag('--video-out')[0] ?? out;
 const only = flag('--only');
+const media = flag('--media')[0];
 
 // ————— Small things —————
 
@@ -176,14 +222,14 @@ function heiDll(): string {
 const pages = new Set<ChildProcess>();
 
 /** Heiward's demo on a free port, its data folder in `work`: its page's address once its ping says it's the demo. */
-async function startDemo(dll: string, work: string): Promise<{ url: string; child: ChildProcess }> {
+async function startDemo(dll: string, work: string, pictures?: string): Promise<{ url: string; child: ChildProcess }> {
   const port = await freePort();
   const temp = path.join(work, 'hei');
   mkdirSync(temp, { recursive: true });
   const [exe, argv] = dll.toLowerCase().endsWith('.exe') ? [dll, []] : ['dotnet', [dll]];
   const child = spawn(exe, [...argv, 'serve', '--no-browser', '--port', String(port)], {
     cwd: root,
-    env: { ...process.env, HEIWARD_DEMO: '1', TEMP: temp, TMP: temp },
+    env: { ...process.env, HEIWARD_DEMO: '1', TEMP: temp, TMP: temp, ...(pictures ? { HEIWARD_DEMO_PICTURES: pictures } : {}) },
     stdio: 'ignore',
     windowsHide: true,
   });
@@ -204,6 +250,25 @@ async function startDemo(dll: string, work: string): Promise<{ url: string; chil
 async function stopDemo(child: ChildProcess) {
   await stopTree(child);
   pages.delete(child);
+}
+
+/** The real pictures (PICTURES) made from --media's files into `work`\pictures, by ffmpeg: that folder. */
+function preparePictures(ffmpeg: string, from: string, work: string): string {
+  const dir = path.join(work, 'pictures');
+  mkdirSync(dir, { recursive: true });
+  const files = readdirSync(from);
+  const source = (name: string) => {
+    const file = files.find((f) => path.parse(f).name.toLowerCase() === name.toLowerCase());
+    if (!file) throw new Error(`--media has no ${name}.* (${from}): see the top of tools/demo-media.ts for what it holds.`);
+    return path.join(from, file);
+  };
+  for (const [name, p] of Object.entries(PICTURES)) {
+    const fit = `scale=w='min(${THUMB},iw)':h='min(${THUMB},ih)':force_original_aspect_ratio=decrease`;
+    run(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', ...(p.at !== undefined ? ['-ss', String(p.at)] : []), '-i', source(p.from),
+      '-frames:v', '1', '-vf', [p.vf, fit].filter(Boolean).join(','), '-q:v', '3', path.join(dir, `${name}.jpg`)]);
+  }
+  console.log(`${Object.keys(PICTURES).length} real pictures from ${from}`);
+  return dir;
 }
 
 // ————— Edge, by its DevTools protocol —————
@@ -499,11 +564,12 @@ class Guide {
     );
   }
 
-  /** The pointer moved to (x, y), at its pace. */
+  /** The pointer moved to (x, y), at its pace, and the mouse with it: what it hovers is what it points at. */
   async point(x: number, y: number) {
     await this.eval(POINTER);
     await this.eval(`(() => { const p = document.getElementById('demo-pointer'); p.style.left = '${x}px'; p.style.top = '${y}px'; return true; })()`);
     await sleep(900);
+    await this.edge.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, this.session);
   }
 
   /** The pointer beside the element's first line, without a click, off its words: what the person reads next. */
@@ -538,44 +604,68 @@ class Guide {
   }
 }
 
-/** The walkthrough, about 45 seconds. */
+/** The `n`th set's card in the view shown, at the top of its scroller, less a margin. */
+const CARD = (n: number, margin = 16) =>
+  `((c) => { const e = [...document.querySelectorAll('main.view:not(.hidden) .card')].filter((e) => e.querySelector('img.thumb'))[${n}]; return e && c ? e.getBoundingClientRect().top - c.getBoundingClientRect().top + c.scrollTop - ${margin} : 0; })(${SCROLLER})`;
+
+/** The view shown has `n` sets' cards, loaded or not. */
+const CARDS = (n: number) => `document.querySelectorAll('main.view:not(.hidden) .card img.thumb').length >= ${n * 2}`;
+
+/** The walkthrough, about 50 seconds. */
 async function tour(g: Guide) {
-  // Home: free space, the Dev Drives tile, the copies, the developer files, what was freed; the drives below.
-  await g.hold(3000);
-  // The Dev Drives tile opens its card: what the Dev Drives' files hold beyond what they use, and what comes back.
-  await g.click('#tiles .tile', /Dev Drives/, 1600);
-  await g.scroll(TOP('#devdrives', 90), 1400);
-  await g.hold(2200);
-  // Its cleanup: at the next restart or shutdown, about 14.2 GB comes back; the last time, and so far.
-  await g.show('#devdrives li', /next restart or shutdown/);
-  await g.hold(3200);
-  await g.show('#devdrives li', /Last time/);
+  // Look-alikes: a trip's shots of one moment, found by the AI model on the NPU; nothing checked, the person picks.
+  await g.hold(2400);
+  await g.show('main.view:not(.hidden) .item .relation', /alike/);
+  await g.hold(2600);
+  await g.scroll(CARD(1), 1500);
+  await g.until('the next sets\' thumbnails', THUMBS_IN(3));
   await g.hold(2000);
   // The duplicates: the folders where cleaning up frees the most.
-  await g.scroll('0', 1000);
-  await g.click('#tab-copies', undefined, 1400);
-  await g.hold(1800);
-  // A folder of phone backups: copies of the Camera Roll, checked; the originals kept.
-  await g.click('#hotspots .hotspot', /Phone backup.2024/, 1200);
-  await g.until('the thumbnails', THUMBS_IN(2));
-  await g.hold(2600);
-  await g.scroll('560', 1800);
-  await g.hold(2400);
-  // The Developer area: the repositories, their pull requests, and what the tools recreate.
   await g.click('#crumbs button, #crumbs a', /This PC/, 1000);
+  await g.click('#tab-copies', undefined, 1300);
+  // The old laptop's videos: a family video backed up there, and a film's 720p copy; the copies checked, the originals kept.
+  await g.click('#hotspots .hotspot', /Old laptop.Videos/, 1200);
+  // The folder view shows the look-alikes, as the trip's did last: its copies are a click away.
+  await g.click('main.view:not(.hidden) .segmented button', /Copies to clean up/, 1000);
+  await g.until('the videos\' sets', CARDS(2));
+  await g.scroll(CARD(0), 1300);
+  await g.until('the videos\' thumbnails', THUMBS_IN(2));
+  await g.hold(2200);
+  await g.scroll(CARD(1), 1400);
+  await g.until('the film\'s thumbnails', THUMBS_IN(2));
+  await g.show('main.view:not(.hidden) .item .relation', /Smaller copy/);
+  await g.hold(2800);
+  // A folder of phone backups: copies of the Camera Roll, checked; the originals kept.
+  await g.click('#crumbs button, #crumbs a', /This PC/, 1000);
+  await g.click('#hotspots .hotspot', /Phone backup.2024/, 1200);
+  await g.until('the sets', CARDS(3));
+  await g.until('the thumbnails', THUMBS_IN(2));
+  await g.hold(2000);
+  await g.scroll(CARD(2), 1600);
+  await g.hold(1800);
+  // Home: the Dev Drives tile opens its card: at the next restart or shutdown, about 14.2 GB comes back.
+  await g.click('#crumbs button, #crumbs a', /This PC/, 1000);
+  await g.until('the home page', HOME_READY);
+  await g.click('#tiles .tile', /Dev Drives/, 1500);
+  await g.scroll(TOP('#devdrives', 90), 1300);
+  await g.hold(1000);
+  await g.show('#devdrives li', /next restart or shutdown/);
+  await g.hold(2600);
+  // The Developer area: the repositories, their pull requests, and what the tools recreate.
+  await g.scroll('0', 900);
   await g.click('#tab-dev', undefined, 1200);
-  await g.hold(1400);
+  await g.hold(900);
   await g.click('#dev-card .btn', /Review/, 1200);
   await g.until('the Developer area', "/Ready to merge/.test(document.body.innerText)");
-  await g.hold(3000);
-  await g.scroll('innerHeight * 0.7', 1800);
-  await g.hold(2800);
+  await g.hold(2600);
+  await g.scroll('innerHeight * 0.7', 1700);
+  await g.hold(2600);
 }
 
 async function video(edge: Edge, url: string, work: string, dir: string, ffmpeg: string) {
   const session = await edge.tab(VIDEO_W, VIDEO_H, VIDEO_SCALE, 'light');
   try {
-    await ready(edge, session, url, { hash: '#/', tab: 'drives', ready: HOME_READY });
+    await ready(edge, session, url, { hash: '#/f/' + encodeURIComponent(TRIP), ready: THUMBS_IN(3) });
     const rec = new Recording(edge, session, path.join(work, 'frames'));
     await rec.start();
     try {
@@ -634,7 +724,7 @@ async function main() {
   const makeShots = !words.length || words.includes('shots');
   const makeVideo = !words.length || words.includes('video');
   if ((makeShots && !shotsOut) || (makeVideo && !videoOut)) throw new Error('Say where the pictures go: --out <folder> (or --shots-out and --video-out).');
-  const ffmpeg = makeVideo ? ffmpegExe() : '';
+  const ffmpeg = makeVideo || media ? ffmpegExe() : '';
   if (makeVideo) h264(ffmpeg);
   const dll = heiDll();
   for (const dir of [makeShots && shotsOut, makeVideo && videoOut]) if (dir) mkdirSync(dir, { recursive: true });
@@ -652,7 +742,7 @@ async function main() {
   const interrupted = () => void finish().finally(() => process.exit(130));
   process.once('SIGINT', interrupted).once('SIGTERM', interrupted);
   try {
-    const { url } = await startDemo(dll, work);
+    const { url } = await startDemo(dll, work, media ? preparePictures(ffmpeg, media, work) : undefined);
     await edge.start(path.join(work, 'edge'));
     if (makeShots) await shots(edge, url, shotsOut!);
     if (makeVideo) await video(edge, url, work, videoOut!, ffmpeg);
