@@ -14,6 +14,7 @@
 // */
 //
 
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -74,14 +75,21 @@ namespace HEI.Agent {
 		readonly List<ReportGroup> groups = new();
 		readonly Dictionary<string, Folder> folders = new(StringComparer.OrdinalIgnoreCase);
 		readonly Random rnd = new(20261218);
+		/// <summary>The folder of real pictures (<see cref="DemoMode.PicturesSwitch"/>), or null: every thumbnail drawn.</summary>
+		readonly string? picturesFolder;
+		/// <summary>Each set's file's picture in that folder: its name there, without ".jpg".</summary>
+		readonly Dictionary<string, string> pictures = new(StringComparer.OrdinalIgnoreCase);
+		readonly ConcurrentDictionary<string, byte[]?> real = new(StringComparer.OrdinalIgnoreCase);
+		int photos, homeVideos;
 
-		DemoWorld(DateTime nowUtc) {
+		DemoWorld(DateTime nowUtc, string? picturesFolder) {
 			created = nowUtc;
 			scanEnded = nowUtc.AddMinutes(-38);
+			this.picturesFolder = picturesFolder;
 		}
 
-		public static DemoWorld Create(DateTime nowUtc) {
-			var world = new DemoWorld(nowUtc);
+		public static DemoWorld Create(DateTime nowUtc, string? picturesFolder = null) {
+			var world = new DemoWorld(nowUtc, picturesFolder);
 			world.MakeDuplicates();
 			world.MakeLibrary();
 			world.MakeFolders();
@@ -166,71 +174,89 @@ namespace HEI.Agent {
 					long size = Size(4.4 * MiB);
 					var (w, h) = rnd.Next(10) < 3 ? (3024, 4032) : (4032, 3024);
 					string name = $"IMG_{t:yyyyMMdd_HHmmss}.jpg";
-					AddGroup("image", null,
+					AddGroup("image", null, Shown(Photo(),
 						Item($@"{Pictures}\Camera Roll\{year}\{name}", size, w, h, t, "keep"),
-						Item($@"{Pictures}\Phone backup\{year}\{name}", size, w, h, t.AddDays(rnd.Next(2, 40)), "identical"));
+						Item($@"{Pictures}\Phone backup\{year}\{name}", size, w, h, t.AddDays(rnd.Next(2, 40)), "identical")));
 				}
 			foreach (var (at, bytes, w, h, sec) in new[] {
 				(new DateTime(2024, 8, 12, 14, 2, 33), 1_350_000_000L, 3840, 2160, 252.0), (new DateTime(2024, 11, 3, 10, 15, 44), 820_000_000L, 1920, 1080, 400.0),
 				(new DateTime(2025, 4, 19, 16, 30, 12), 640_000_000L, 1920, 1080, 311.0),
 			}) {
 				string name = $"VID_{at:yyyyMMdd_HHmmss}.mp4";
-				AddGroup("video", null,
+				AddGroup("video", null, Shown(HomeVideo(),
 					Video($@"{Videos}\Phone\{name}", bytes, w, h, sec, at, "keep"),
-					Video($@"{Pictures}\Phone backup\{at.Year}\{name}", bytes, w, h, sec, at.AddDays(9), "identical"));
+					Video($@"{Pictures}\Phone backup\{at.Year}\{name}", bytes, w, h, sec, at.AddDays(9), "identical")));
 			}
-			// The old laptop's backup, of what's on the Media drive now.
+			// The old laptop's backup, of what's on the Media drive now: a family video, and (below) a film at 720p.
 			DateTime beach = new(2019, 7, 14, 15, 32, 0);
-			AddGroup("video", null,
+			AddGroup("video", null, Shown(HomeVideo(),
 				Video(@"D:\Videos\Family\2019-07-14 Beach day.mp4", 1_080_000_000, 1920, 1080, 524, beach, "keep"),
-				Video(@"E:\Backup\Old laptop\Videos\2019-07-14 Beach day.mp4", 1_080_000_000, 1920, 1080, 524, beach.AddMonths(5), "identical"));
+				Video(@"E:\Backup\Old laptop\Videos\2019-07-14 Beach day.mp4", 1_080_000_000, 1920, 1080, 524, beach.AddMonths(5), "identical")));
 			for (int n = 0; n < 9; n++) {
 				DateTime t = Moment(2019);
 				long size = Size(3.1 * MiB);
 				string name = $"DSC{4100 + n * 7:00000}.JPG";
-				AddGroup("image", null,
+				AddGroup("image", null, Shown(Photo(),
 					Item($@"D:\Photos\2019\{name}", size, 4000, 3000, t, "keep"),
-					Item($@"E:\Backup\Old laptop\Pictures\2019\{name}", size, 4000, 3000, t.AddMonths(6), "identical"));
+					Item($@"E:\Backup\Old laptop\Pictures\2019\{name}", size, 4000, 3000, t.AddMonths(6), "identical")));
 			}
-			// Downloads: photos sent back, and a drone flight shared at 720p.
+			// Downloads: photos sent back.
 			for (int n = 0; n < 6; n++) {
 				DateTime t = Moment(2025);
 				long size = Size(3.6 * MiB);
 				string name = $"IMG_{t:yyyyMMdd_HHmmss}";
-				AddGroup("image", null,
+				AddGroup("image", null, Shown(Photo(),
 					Item($@"{Pictures}\Camera Roll\2025\{name}.jpg", size, 4032, 3024, t, "keep"),
-					Item($@"{Downloads}\{name} (1).jpg", size, 4032, 3024, t.AddDays(3), "identical"));
+					Item($@"{Downloads}\{name} (1).jpg", size, 4032, 3024, t.AddDays(3), "identical")));
 			}
-			DateTime flight = new(2024, 5, 18, 9, 41, 0);
-			AddGroup("video", "highest resolution (3840 × 2160)",
-				Video(@"D:\Videos\Drone\Flight 2024-05-18 03.mp4", 1_900_000_000, 3840, 2160, 233, flight, "keep"),
-				Video($@"{Downloads}\Flight 2024-05-18 03 (720p).mp4", 310_000_000, 1280, 720, 233, flight.AddDays(2), "smaller", similarity: 99.4f));
+			// A film in 4K, and the 720p copy the old laptop had: Big Buck Bunny (the Blender Foundation's open film, 9 min 56 s),
+			// its frames when the demo has real pictures.
+			DateTime film = new(2019, 5, 18, 9, 41, 0);
+			AddGroup("video", "highest resolution (3840 × 2160)", Shown("movie",
+				Video(@"D:\Videos\Movies\Big Buck Bunny (2008).mp4", 1_900_000_000, 3840, 2160, 596, film, "keep"),
+				Video(@"E:\Backup\Old laptop\Videos\Big Buck Bunny (2008) 720p.mp4", 310_000_000, 1280, 720, 596, film.AddMonths(2), "smaller", similarity: 99.4f)));
 			// Saved again by an app, smaller at the same size.
 			for (int n = 0; n < 4; n++) {
 				DateTime t = Moment(2024);
 				string name = $"IMG_{t:yyyyMMdd_HHmmss}.jpg";
-				AddGroup("image", "the original: same resolution, and the oldest file",
+				AddGroup("image", "the original: same resolution, and the oldest file", Shown(Photo(),
 					Item($@"{Pictures}\Camera Roll\2024\{name}", Size(4.6 * MiB), 4032, 3024, t, "keep"),
-					Item($@"{Pictures}\Saved Pictures\{name}", Size(1.1 * MiB), 4032, 3024, t.AddDays(20), "compressed", similarity: 99.8f));
+					Item($@"{Pictures}\Saved Pictures\{name}", Size(1.1 * MiB), 4032, 3024, t.AddDays(20), "compressed", similarity: 99.8f)));
 			}
 			// Look-alikes: other shots of one moment, and an edit; nothing checked, the person picks.
 			int dsc = 23400; // above the library's own DSC numbers in that folder
 			for (int n = 0; n < 6; n++) {
 				DateTime t = new DateTime(2024, 4, 2, 9, 0, 0).AddDays(n).AddMinutes(rnd.Next(600));
-				var shots = Enumerable.Range(0, 3).Select(k => Item($@"D:\Photos\2024\Japan\DSC{dsc + n * 37 + k * 2:00000}.JPG", Size(6.1 * MiB), 6000, 4000,
+				var shots = Enumerable.Range(0, 3).Select(k => Item($@"D:\Photos\2024\Germany\DSC{dsc + n * 37 + k * 2:00000}.JPG", Size(6.1 * MiB), 6000, 4000,
 					t.AddSeconds(k * 14), k == 0 ? "keep" : "variant", similarity: k == 0 ? 100 : 95.1f + (float)rnd.NextDouble() * 1.7f, ai: k > 0)).ToArray();
-				AddGroup("image", null, shots);
+				AddGroup("image", null, Shown(shots.Select((_, k) => $"trip-{n + 1}-{k + 1}").ToArray(), shots));
 			}
 			foreach (int number in new[] { 4512, 4588 }) {
 				DateTime t = new DateTime(2019, 9, 21, 13, 0, 0).AddMinutes(number - 4500);
-				AddGroup("image", null,
-					Item($@"D:\Photos\2019\Wedding\DSC{number:00000}.JPG", Size(7.8 * MiB), 6000, 4000, t, "keep"),
-					Item($@"D:\Photos\2019\Wedding\DSC{number:00000}-edited.jpg", Size(5.2 * MiB), 6000, 4000, t.AddDays(30), "edited", similarity: 98.2f, ai: true));
+				string edit = number == 4512 ? "edit-1" : "edit-2";
+				AddGroup("image", null, Shown([edit + "-1", edit + "-2"],
+					Item($@"D:\Photos\2019\Valencia\DSC{number:00000}.JPG", Size(7.8 * MiB), 6000, 4000, t, "keep"),
+					Item($@"D:\Photos\2019\Valencia\DSC{number:00000}-edited.jpg", Size(5.2 * MiB), 6000, 4000, t.AddDays(30), "edited", similarity: 98.2f, ai: true)));
 			}
 			DateTime garden = new(2025, 6, 8, 18, 12, 40);
-			AddGroup("image", null,
+			AddGroup("image", null, Shown(["moment-1", "moment-2"],
 				Item($@"{Pictures}\Camera Roll\2025\IMG_{garden:yyyyMMdd_HHmmss}.jpg", Size(4.3 * MiB), 4032, 3024, garden, "keep"),
-				Item($@"{Pictures}\Camera Roll\2025\IMG_{garden.AddSeconds(51):yyyyMMdd_HHmmss}.jpg", Size(4.2 * MiB), 4032, 3024, garden.AddSeconds(51), "variant", similarity: 95.6f, ai: true));
+				Item($@"{Pictures}\Camera Roll\2025\IMG_{garden.AddSeconds(51):yyyyMMdd_HHmmss}.jpg", Size(4.2 * MiB), 4032, 3024, garden.AddSeconds(51), "variant", similarity: 95.6f, ai: true)));
+		}
+
+		/// <summary>The next plain copy's photo among the real pictures: photo-1, photo-2…, taken in turn (<see cref="Real"/>).</summary>
+		string Photo() => $"photo-{++photos}";
+
+		/// <summary>The next home video's frame among the real pictures: home-1, home-2….</summary>
+		string HomeVideo() => $"home-{++homeVideos}";
+
+		/// <summary>The set's files, every one shown by the same real picture: a copy is the same picture.</summary>
+		ReportItem[] Shown(string picture, params ReportItem[] items) => Shown(items.Select(_ => picture).ToArray(), items);
+
+		/// <summary>The set's files, each shown by its own real picture: <paramref name="names"/>[i] for items[i].</summary>
+		ReportItem[] Shown(string[] names, params ReportItem[] items) {
+			for (int i = 0; i < items.Length; i++) pictures[items[i].Path] = names[i];
+			return items;
 		}
 
 		DateTime Moment(int year) =>
@@ -286,8 +312,8 @@ namespace HEI.Agent {
 				new($@"{Videos}\Captures", 85, 160 * MiB, 2024, 2025, (t, _) => $"Recording {t:yyyy-MM-dd HHmmss}.mp4"),
 				new($@"{Profile}\Desktop", 120, 2.4 * MiB, 2025, 2025, Img),
 				new(@"D:\Photos\2022\Iceland", 1400, 6.1 * MiB, 2022, 2022, (_, n) => $"DSC{12000 + n:00000}.JPG"),
-				new(@"D:\Photos\2024\Japan", 2300, 6.1 * MiB, 2024, 2024, (_, n) => $"DSC{20000 + n:00000}.JPG"),
-				new(@"D:\Photos\2019\Wedding", 1150, 7.8 * MiB, 2019, 2019, (_, n) => $"DSC{3000 + n:00000}.JPG"),
+				new(@"D:\Photos\2024\Germany", 2300, 6.1 * MiB, 2024, 2024, (_, n) => $"DSC{20000 + n:00000}.JPG"),
+				new(@"D:\Photos\2019\Valencia", 1150, 7.8 * MiB, 2019, 2019, (_, n) => $"DSC{3000 + n:00000}.JPG"),
 				new(@"D:\Videos\Family", 420, 650 * MiB, 2016, 2025, (t, n) => $"{t:yyyy-MM-dd} {family[n % family.Length]}.mp4"),
 				new(@"D:\Videos\Holidays", 310, 820 * MiB, 2016, 2025, (t, n) => $"{t:yyyy-MM} {trips[n % trips.Length]} {n / trips.Length + 1:00}.mp4"),
 				new(@"D:\Videos\Drone", 180, 1400 * MiB, 2021, 2025, (t, n) => $"Flight {t:yyyy-MM-dd} {n % 9 + 1:00}.mp4"),
@@ -447,14 +473,35 @@ namespace HEI.Agent {
 		// ---------------------------------------------------------------- thumbnails
 
 		/// <summary>
-		/// A thumbnail for a set's file: the landscape picture Heiward's own art draws for a photo (tools/art/make-art.mjs's
-		/// photo()), a scene of its own for each set. A plain copy is the kept file's picture; a look-alike moves a little,
-		/// and an edit is warmer. Nothing from any PC.
+		/// A thumbnail for a set's file, and its type. With a folder of real pictures (<see cref="DemoMode.PicturesSwitch"/>),
+		/// the file's own JPEG there: a copy the same picture as the file it copies, a look-alike another shot of the moment,
+		/// an edit the edited picture, a video a frame of a real video. Otherwise, or when the folder has none for it, the
+		/// landscape picture Heiward's own art draws for a photo (tools/art/make-art.mjs's photo()), a scene of its own for each
+		/// set: a plain copy is the kept file's picture; a look-alike moves a little, and an edit is warmer. Nothing from any PC.
 		/// </summary>
-		public string? Thumbnail(string key, int index) {
+		public (byte[] Body, string Type)? Thumbnail(string key, int index) {
 			ReportGroup? g = Estate.PageSets.Groups().FirstOrDefault(x => x.Key == key);
 			if (g == null || index < 0 || index >= g.Items.Count) return null;
-			return Scene(g, g.Items[index], index);
+			if (Real(g.Items[index]) is { } jpeg) return (jpeg, "image/jpeg");
+			return (Encoding.UTF8.GetBytes(Scene(g, g.Items[index], index)), "image/svg+xml");
+		}
+
+		/// <summary>
+		/// The file's real picture: <c>&lt;name&gt;.jpg</c> in the folder of them, read once. The plain copies' photos are
+		/// taken in turn from those there (photo-1.jpg to photo-N.jpg), so a short folder serves them all.
+		/// </summary>
+		byte[]? Real(ReportItem item) {
+			if (picturesFolder == null || !pictures.TryGetValue(item.Path, out string? name)) return null;
+			return real.GetOrAdd(name, n => {
+				if (n.StartsWith("photo-", StringComparison.Ordinal) && int.TryParse(n.AsSpan(6), out int number)) {
+					int count = 0;
+					while (File.Exists(Path.Combine(picturesFolder, $"photo-{count + 1}.jpg"))) count++;
+					if (count == 0) return null;
+					n = $"photo-{(number - 1) % count + 1}";
+				}
+				string file = Path.Combine(picturesFolder, n + ".jpg");
+				return File.Exists(file) ? File.ReadAllBytes(file) : null;
+			});
 		}
 
 		static readonly (string Top, string Bottom)[] Skies = {

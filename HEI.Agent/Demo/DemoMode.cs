@@ -32,6 +32,13 @@ namespace HEI.Agent {
 		/// <summary>The switch: <c>HEIWARD_DEMO=1</c>, nothing else.</summary>
 		public const string Switch = "HEIWARD_DEMO";
 
+		/// <summary>
+		/// A folder of real pictures for the thumbnails, in place of the drawn ones (<see cref="DemoWorld.Thumbnail"/>): JPEGs
+		/// that tools/demo-media.ts makes from freely licensed photos and videos (its --media). Without it, or with a folder
+		/// that isn't there, every thumbnail is drawn.
+		/// </summary>
+		public const string PicturesSwitch = "HEIWARD_DEMO_PICTURES";
+
 		/// <summary>Every POST's answer, as Manor's demo refuses them.</summary>
 		public const string Refusal = "This is a demo: nothing changes.";
 
@@ -72,7 +79,8 @@ namespace HEI.Agent {
 			using var stop = new CancellationTokenSource();
 			Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 			try {
-				World = DemoWorld.Create(DateTime.UtcNow);
+				string? pictures = Environment.GetEnvironmentVariable(PicturesSwitch);
+				World = DemoWorld.Create(DateTime.UtcNow, Directory.Exists(pictures) ? Path.GetFullPath(pictures) : null);
 				if (port == 0) port = DemoServer.FreePort();
 				AgentConfig cfg = World.Seed(port);
 				return await DemoServer.RunAsync(World, cfg, port, openBrowser, stop.Token);

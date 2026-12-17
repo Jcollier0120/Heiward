@@ -93,9 +93,9 @@ namespace HEI.Agent {
 					: Results.NotFound(new { error = "That folder isn't one Heiward scans." }));
 			app.MapGet("/api/sizes", (HttpContext ctx) => Results.Json(world.Sizes(ctx.Request.Query["path"]), AgentConfig.Json));
 			app.MapGet("/api/thumb/{key}/{index:int}", (HttpContext ctx, string key, int index) => {
-				if (world.Thumbnail(key, index) is not { } svg) return Results.NotFound();
+				if (world.Thumbnail(key, index) is not { } picture) return Results.NotFound();
 				ctx.Response.Headers.ContentSecurityPolicy = "default-src 'none'";
-				return Results.Content(svg, "image/svg+xml");
+				return Results.Bytes(picture.Body, picture.Type);
 			});
 			app.MapGet("/api/dev", () => DevMode.Now(cfg) is { On: false } off ? Results.Conflict(new { error = off.PageOffText })
 				: Results.Json(new { report = DevReport.Load() ?? new DevReport(), projects = AgentConfig.Load().DevProjects, roles = ManorRoles.Standalone.Describe() }, AgentConfig.Json));

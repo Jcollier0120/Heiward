@@ -6371,7 +6371,9 @@ function groupCard(g, folder) {
   const card = el('div', 'card');
   const head = el('div', 'card-head');
   const left = el('div', 'left');
-  const [cls, label] = KIND[g.kind] || ['same', g.kind];
+  const [cls, named] = KIND[g.kind] || ['same', g.kind];
+  // A video's copies are copies of one video, not of a picture.
+  const label = g.kind === 'copies' && g.media === 'video' ? 'Copies of one video' : named;
   left.append(el('span', 'badge ' + cls, label));
   // Found by another of your PCs, which scanned this one's files for it: removed here as any other set, with your say.
   if (g.foundOn) left.append(el('span', 'badge found', 'Found by ' + g.foundOn));

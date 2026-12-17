@@ -17,15 +17,18 @@ public sealed class DemoModeTests : IClassFixture<DemoModeTests.Demo> {
 	public DemoModeTests(Demo demo) => this.demo = demo;
 
 	/// <summary>hei in demo mode on a free port, its temp folder (and so its data folder) one of the test's own.</summary>
-	public sealed class Demo : IAsyncLifetime {
+	public class Demo : IAsyncLifetime {
 		public string Temp { get; } = Path.Combine(Path.GetTempPath(), "hei-demo-test-" + Guid.NewGuid().ToString("N")[..8]);
 		public int Port { get; } = FreePort();
 		public HttpClient Http { get; private set; } = null!;
 		Process? hei;
 
+		/// <summary>What else hei's environment has (none here).</summary>
+		protected virtual IReadOnlyDictionary<string, string>? Environment => null;
+
 		public async Task InitializeAsync() {
 			Directory.CreateDirectory(Temp);
-			hei = Start(Temp, "serve", "--no-browser", "--port", Port.ToString());
+			hei = Start(Temp, Environment, "serve", "--no-browser", "--port", Port.ToString());
 			Http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{Port}/"), Timeout = TimeSpan.FromSeconds(30) };
 			var until = DateTime.UtcNow.AddSeconds(90);
 			while (true) {
@@ -58,8 +61,31 @@ public sealed class DemoModeTests : IClassFixture<DemoModeTests.Demo> {
 		public string Home => Directory.GetDirectories(Temp, "heiward-demo-*").Single();
 	}
 
+	/// <summary>
+	/// The demo with a folder of real pictures (<see cref="DemoMode.PicturesSwitch"/>): photo-1.jpg and movie.jpg, made-up
+	/// bytes the page is given as they are, and nothing for the other pictures.
+	/// </summary>
+	public sealed class DemoWithPictures : Demo {
+		public static readonly byte[] Photo = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 0xFF, 0xD9];
+		public static readonly byte[] Movie = [0xFF, 0xD8, 0xFF, 0xE0, 7, 8, 9, 0xFF, 0xD9];
+
+		public string Pictures => Path.Combine(Temp, "pictures");
+
+		protected override IReadOnlyDictionary<string, string> Environment {
+			get {
+				Directory.CreateDirectory(Pictures);
+				File.WriteAllBytes(Path.Combine(Pictures, "photo-1.jpg"), Photo);
+				File.WriteAllBytes(Path.Combine(Pictures, "movie.jpg"), Movie);
+				return new Dictionary<string, string> { [DemoMode.PicturesSwitch] = Pictures };
+			}
+		}
+	}
+
 	/// <summary>hei, as the test's build has it beside the tests, with HEIWARD_DEMO=1 and its temp folder in <paramref name="temp"/>.</summary>
-	internal static Process Start(string temp, params string[] args) {
+	internal static Process Start(string temp, params string[] args) => Start(temp, null, args);
+
+	/// <summary>The same, with <paramref name="environment"/> in its environment too.</summary>
+	internal static Process Start(string temp, IReadOnlyDictionary<string, string>? environment, params string[] args) {
 		var psi = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "hei.exe")) {
 			UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
 		};
@@ -69,6 +95,7 @@ public sealed class DemoModeTests : IClassFixture<DemoModeTests.Demo> {
 		psi.Environment["TEMP"] = temp;
 		// The runtime these tests run on, wherever it's installed.
 		psi.Environment["DOTNET_ROOT"] = Path.GetFullPath(Path.Combine(RuntimeEnvironment.GetRuntimeDirectory(), "..", "..", ".."));
+		foreach (var (name, value) in environment ?? new Dictionary<string, string>()) psi.Environment[name] = value;
 		return Process.Start(psi)!;
 	}
 
@@ -296,5 +323,43 @@ public sealed class DemoSwitchTests {
 		finally {
 			Directory.Delete(folder, recursive: true);
 		}
+	}
+}
+
+/// <summary>The demo with a folder of real pictures: the sets' thumbnails are those pictures, and the drawn ones where it has none.</summary>
+public sealed class DemoPicturesTests : IClassFixture<DemoModeTests.DemoWithPictures> {
+	readonly DemoModeTests.DemoWithPictures demo;
+
+	public DemoPicturesTests(DemoModeTests.DemoWithPictures demo) => this.demo = demo;
+
+	async Task<(string Type, byte[] Body)> Thumb(string key, int index) {
+		using var res = await demo.Http.GetAsync($"api/thumb/{key}/{index}");
+		Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+		return (res.Content.Headers.ContentType!.MediaType!, await res.Content.ReadAsByteArrayAsync());
+	}
+
+	async Task IsJpeg(byte[] expected, string key, int index) {
+		var (type, body) = await Thumb(key, index);
+		Assert.Equal("image/jpeg", type);
+		Assert.Equal(expected, body);
+	}
+
+	[Fact]
+	public async Task Thumbnails_AreTheFolders_Pictures() {
+		using var doc = JsonDocument.Parse(await demo.Http.GetStringAsync("api/state"));
+		var sets = doc.RootElement.GetProperty("pending").EnumerateArray()
+			.Select(g => (Key: g.GetProperty("key").GetString()!, Paths: g.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("path").GetString()!).ToList()))
+			.ToList();
+		// The film and its 720p copy: both its frame.
+		var film = sets.Single(g => g.Paths.Any(p => p.Contains("Big Buck Bunny")));
+		for (int i = 0; i < film.Paths.Count; i++) await IsJpeg(DemoModeTests.DemoWithPictures.Movie, film.Key, i);
+		// Every plain copy's photo, from the one photo there: the photos are taken in turn.
+		foreach (var copies in sets.Where(g => g.Paths.Any(p => p.Contains(@"\Phone backup\") && p.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase))).Take(3))
+			await IsJpeg(DemoModeTests.DemoWithPictures.Photo, copies.Key, 1);
+		// A look-alike set, which the folder has no pictures for: drawn.
+		var alike = sets.First(g => g.Paths.Count == 3);
+		var (type, body) = await Thumb(alike.Key, 0);
+		Assert.Equal("image/svg+xml", type);
+		Assert.StartsWith("<svg ", Encoding.UTF8.GetString(body));
 	}
 }
