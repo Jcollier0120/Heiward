@@ -320,8 +320,8 @@ namespace HEI.Core.AI {
 	/// <summary>
 	/// Qualcomm Hexagon (Snapdragon X / X2): Qualcomm's QNN execution provider plugin (NuGet package
 	/// Qualcomm.ML.OnnxRuntime.QNN, SHA256-pinned), of which only the win-arm64 HTP files are kept, in
-	/// {ai}/qnn. It runs the FP32 model in FP16 on the HTP; compiling takes ~5 s, loading the cached
-	/// EP-context model ~0.2 s. Needs ONNX Runtime ≥ 1.24.
+	/// {ai}/qnn, with the package's license files (<see cref="NoticeFiles"/>). It runs the FP32 model in FP16 on the HTP;
+	/// compiling takes ~5 s, loading the cached EP-context model ~0.2 s. Needs ONNX Runtime ≥ 1.24.
 	/// </summary>
 	internal sealed class QnnPack : NpuPack {
 		public const string PackageVersion = "2.6.0";
@@ -340,6 +340,24 @@ namespace HEI.Core.AI {
 			"QnnHtpV73Stub.dll", "libQnnHtpV73Skel.so", "libqnnhtpv73.cat",
 			"QnnHtpV81Stub.dll", "libQnnHtpV81Skel.so", "libqnnhtpv81.cat",
 		};
+
+		/// <summary>
+		/// The package's license files, kept beside the files above: the plugin's MIT license (LICENSE), Qualcomm's AI Stack
+		/// License, under which the HTP libraries come (Qualcomm_LICENSE.pdf), and the third-party notices. Qualcomm's terms ask
+		/// that no notice is removed from what they cover. Not part of <see cref="IsInstalled"/>: a pack downloaded before
+		/// they were kept isn't downloaded again for them (THIRD-PARTY-NOTICES.txt names both licenses).
+		/// </summary>
+		internal static readonly IReadOnlyDictionary<string, string> NoticeFiles = new Dictionary<string, string>(StringComparer.Ordinal) {
+			["LICENSE"] = "LICENSE.txt",
+			["Qualcomm_LICENSE.pdf"] = "Qualcomm_LICENSE.pdf",
+			["ThirdPartyNotices.txt"] = "ThirdPartyNotices.txt",
+		};
+
+		/// <summary>The name a package entry is kept under in {ai}/qnn, or null for the entries left out.</summary>
+		internal static string? Keep(string entry) =>
+			NoticeFiles.TryGetValue(entry, out string? notice) ? notice
+			: entry.StartsWith(PackageNativeDir, StringComparison.Ordinal) && QnnFiles.Contains(entry[PackageNativeDir.Length..]) ? entry[PackageNativeDir.Length..]
+			: null;
 
 		static string QnnFolder => Ai("qnn");
 
@@ -379,10 +397,7 @@ namespace HEI.Core.AI {
 		};
 
 		public override Task DownloadAsync(HttpClient http, IProgress<AiDownloadProgress>? progress, CancellationToken token) =>
-			NpuComponents.ExtractFromNuGetAsync(http, PackageUrl, PackageSha256, $"Qualcomm QNN {PackageVersion}", QnnFolder,
-				entry => entry.StartsWith(PackageNativeDir, StringComparison.Ordinal) && QnnFiles.Contains(entry[PackageNativeDir.Length..])
-					? entry[PackageNativeDir.Length..] : null,
-				progress, token);
+			NpuComponents.ExtractFromNuGetAsync(http, PackageUrl, PackageSha256, $"Qualcomm QNN {PackageVersion}", QnnFolder, Keep, progress, token);
 	}
 
 	/// <summary>

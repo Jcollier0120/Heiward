@@ -126,9 +126,12 @@ $downloads = @(
 		Heading = 'Qualcomm.ML.OnnxRuntime.QNN 2.6.0'
 		Lines = @(
 			'https://www.nuget.org/packages/Qualcomm.ML.OnnxRuntime.QNN/2.6.0'
-			'On a Snapdragon PC: the files that run the model on its NPU (ONNX Runtime''s QNN execution provider and Qualcomm''s'
-			'HTP libraries).'
-			'License: MIT, Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries, and Copyright (c) Microsoft Corporation.'
+			'On a Snapdragon PC: the files that run the model on its NPU, under two licenses, as the package gives them:'
+			'- ONNX Runtime''s QNN execution provider (onnxruntime_providers_qnn.dll): MIT, Copyright (c) Qualcomm Technologies,'
+			'  Inc. and/or its subsidiaries, and Copyright (c) Microsoft Corporation (the package''s LICENSE).'
+			'- Qualcomm''s HTP libraries (QnnHtp.dll, QnnHtpPrepare.dll, QnnSystem.dll and the rest): Qualcomm Technologies, Inc.''s'
+			'  AI Stack License (the package''s Qualcomm_LICENSE.pdf), proprietary terms that apply to whoever downloads or uses them.'
+			'Heiward keeps both license files and the package''s ThirdPartyNotices.txt beside those files, in ai\qnn.'
 		)
 	}
 	@{
