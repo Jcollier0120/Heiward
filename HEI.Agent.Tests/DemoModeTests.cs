@@ -96,8 +96,10 @@ public sealed class DemoModeTests : IClassFixture<DemoModeTests.Demo> {
 
 	/// <summary>
 	/// What would say whose PC this is, each with what it is: the account's name and folders, the PC's name, the temp folder
-	/// (the demo's data folder is in it), this checkout, and the drives' own names (but for the made-up PC's: Windows, Media
-	/// and Backup).
+	/// (the demo's data folder is in it), this checkout, and the drives' own names. But for the names that say nothing of
+	/// whose PC it is, because they are words the demo says of its own: the made-up PC's drives (Windows, Media and Backup),
+	/// and Temp, which GitHub's Windows runners call their D: drive and the page says of its own things (the Temp folder,
+	/// developer files of the "temp" kind, the tempUntouchedDays setting).
 	/// </summary>
 	List<(string What, string Value)> ThisPc() {
 		var found = new List<(string What, string Value)> {
@@ -109,7 +111,7 @@ public sealed class DemoModeTests : IClassFixture<DemoModeTests.Demo> {
 		};
 		foreach (DriveInfo d in DriveInfo.GetDrives()) {
 			try {
-				if (d.IsReady && d.VolumeLabel is { Length: >= 3 } label && label is not ("Windows" or "Media" or "Backup"))
+				if (d.IsReady && d.VolumeLabel is { Length: >= 3 } label && label is not ("Windows" or "Media" or "Backup" or "Temp"))
 					found.Add(($"the label of drive {d.Name.TrimEnd('\\')}", label));
 			}
 			catch (IOException) { }
@@ -123,7 +125,7 @@ public sealed class DemoModeTests : IClassFixture<DemoModeTests.Demo> {
 		var all = strings.ToList();
 		foreach (var (what, mine) in ThisPc()) {
 			string? hit = all.FirstOrDefault(s => s.Contains(mine, StringComparison.OrdinalIgnoreCase));
-			Assert.True(hit is null, $"{where} holds \"{hit}\", in which is {what}: \"{mine}\".");
+			Assert.True(hit is null, $"{where} holds \"{hit}\", which holds \"{mine}\", {what}.");
 		}
 	}
 

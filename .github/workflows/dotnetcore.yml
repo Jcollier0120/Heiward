@@ -16,10 +16,6 @@ jobs:
     runs-on: windows-latest
 
     steps:
-    - name: (temporary) The runner's drives
-      run: |
-        [System.IO.DriveInfo]::GetDrives() | ForEach-Object { if ($_.IsReady) { "$($_.Name) label='$($_.VolumeLabel)' format=$($_.DriveFormat) type=$($_.DriveType) size=$([math]::Round($_.TotalSize / 1GB, 1)) GB" } else { "$($_.Name) not ready" } }
-        "user=$env:USERNAME machine=$env:COMPUTERNAME temp=$env:TEMP"
     - uses: actions/checkout@v5
     - name: Setup .NET
       uses: actions/setup-dotnet@v5
