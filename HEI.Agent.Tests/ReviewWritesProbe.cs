@@ -52,6 +52,7 @@ public class ReviewWritesProbe {
 		public bool? SameUpClose(string a, string b) => true;
 		public bool? SameColors(string a, string b) => true;
 		public bool? SameDetail(string a, string b) => true;
+		public bool? HasTexture(string a, string b) => true;
 	}
 
 	[Fact]

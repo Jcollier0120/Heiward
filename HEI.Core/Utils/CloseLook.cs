@@ -28,9 +28,10 @@ namespace HEI.Core.Utils {
 
 		/// <summary>
 		/// Two photos looked at up close: their largest block difference (0–255), the side they were decoded at (0: too small to
-		/// look closer at), and each one's detail at that side (<see cref="Detail(byte[], int)"/>; 0 at side 0).
+		/// look closer at), each one's detail at that side (<see cref="Detail(byte[], int)"/>; 0 at side 0), and each one's
+		/// texture there (<see cref="GrayBytesUtils.BlockTexture"/>; 0 at side 0).
 		/// </summary>
-		internal readonly record struct Result(double Difference, int Side, double DetailA, double DetailB);
+		internal readonly record struct Result(double Difference, int Side, double DetailA, double DetailB, double TextureA = 0, double TextureB = 0);
 
 		/// <summary>The pictures' largest block difference (0–255) up close; 0 for pictures too small to look closer at; null when either can't be decoded.</summary>
 		internal static double? Difference(string a, string b) => Look(a, b)?.Difference;
@@ -43,8 +44,13 @@ namespace HEI.Core.Utils {
 				return new Result(0, 0, 0, 0); // under 64 pixels a side, the 32×32 frame already sees the whole picture
 			if (!WicImageDecoder.TryDecodeGray(a, side, out byte[]? ga) || !WicImageDecoder.TryDecodeGray(b, side, out byte[]? gb))
 				return null;
-			return new Result(GrayBytesUtils.BlockDifference(ga!, gb!, side), side, Detail(ga!, side), Detail(gb!, side));
+			return new Result(GrayBytesUtils.BlockDifference(ga!, gb!, side), side, Detail(ga!, side), Detail(gb!, side),
+				GrayBytesUtils.BlockTexture(ga!, side), GrayBytesUtils.BlockTexture(gb!, side));
 		}
+
+		/// <summary>The picture's <see cref="GrayBytesUtils.BlockTexture"/> decoded at <paramref name="side"/>, as <see cref="Look"/> decodes it; null when it can't be decoded.</summary>
+		internal static double? Texture(string path, int side) =>
+			WicImageDecoder.TryDecodeGray(path, side, out byte[]? gray) ? GrayBytesUtils.BlockTexture(gray!, side) : null;
 
 		/// <summary>The side two photos are looked at up close: the largest of 512, 256, 128 and 64 both have; 0 under 64; null when either's size can't be read.</summary>
 		internal static int? SideFor(string a, string b) {

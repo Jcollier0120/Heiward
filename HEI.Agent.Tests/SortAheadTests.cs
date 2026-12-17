@@ -127,6 +127,7 @@ public sealed class SortAheadTests : IDisposable {
 		public bool? SameUpClose(string a, string b) => Here(a) && Here(b) ? true : null;
 		public bool? SameColors(string a, string b) => Here(a) && Here(b) ? true : null;
 		public bool? SameDetail(string a, string b) => Here(a) && Here(b) ? true : null;
+		public bool? HasTexture(string a, string b) => Here(a) && Here(b) ? true : null;
 		public bool? LinesUp(string keep, string other) =>
 			!Here(keep) || !Here(other) || TooEvenToLineUp.Contains(keep) || TooEvenToLineUp.Contains(other) ? null : true;
 		public (int W, int H)? PictureSize(string path) => Here(path) && Words.ContainsKey(path) ? (1080, 2340) : null;

@@ -163,10 +163,17 @@ namespace HEI.Agent {
 		/// </summary>
 		bool? SameUpClose(string a, string b);
 		/// <summary>
-		/// Photos: the two have the same colours too (<see cref="ColorLook"/>, at most <see cref="ReportBuilder.SameColorsLimit"/>
-		/// apart); null when it can't be told, as for <see cref="SameUpClose"/>.
+		/// Photos and videos: the two have the same colours too (<see cref="ColorLook"/>, at most <see cref="ReportBuilder.SameColorsLimit"/>
+		/// apart; a video's frames at the positions of its gray frames); null when it can't be told, as for <see cref="SameUpClose"/>.
 		/// </summary>
 		bool? SameColors(string a, string b);
+		/// <summary>
+		/// Photos: the close look has something to go on: each of the two, decoded as it looks, varies within some block by at
+		/// least <see cref="ReportBuilder.EvenTextureLimit"/> (<see cref="GrayBytesUtils.BlockTexture"/>). Up close two pictures
+		/// whose blocks agree differ by at most their two textures together: two with little (a plain wall, plaster, fog, a blank
+		/// page) pass every look as each other's copy, whatever they are. Null when it can't be told, as for <see cref="SameUpClose"/>.
+		/// </summary>
+		bool? HasTexture(string a, string b);
 		/// <summary>
 		/// Photos: the two are as sharp as each other up close too (<see cref="CloseLook.DetailKept"/>, at least
 		/// <see cref="ReportBuilder.SameDetailLimit"/>); null when it can't be told, as for <see cref="SameUpClose"/>.
@@ -287,11 +294,35 @@ namespace HEI.Agent {
 			if (MayRead?.Invoke(a) == false || MayRead?.Invoke(b) == false || CloseLook.Look(a, b) is not { } look)
 				return null;
 			if (look.Side > 0) {
-				// Kept for SameDetail: the close look's decode tells how sharp each one is too.
+				// Kept for SameDetail and HasTexture: the close look's decode tells how sharp each one is, and how even.
 				details[DetailKey(a, look.Side)] = look.DetailA;
 				details[DetailKey(b, look.Side)] = look.DetailB;
+				textures[DetailKey(a, look.Side)] = look.TextureA;
+				textures[DetailKey(b, look.Side)] = look.TextureB;
 			}
 			return look.Difference <= ReportBuilder.CloseLookLimit;
+		}
+
+		public bool? HasTexture(string a, string b) {
+			if (MayRead?.Invoke(a) == false || MayRead?.Invoke(b) == false || CloseLook.SideFor(a, b) is not int side)
+				return null;
+			if (side == 0)
+				return true; // under 64 pixels a side, the 32×32 frame already sees the whole picture
+			double? ta = Texture(a, side);
+			if (ta < ReportBuilder.EvenTextureLimit) return false;
+			double? tb = Texture(b, side);
+			if (tb < ReportBuilder.EvenTextureLimit) return false;
+			return ta != null && tb != null ? true : null;
+		}
+
+		/// <summary>Each photo's texture at a close-look side (<see cref="GrayBytesUtils.BlockTexture"/>): kept from its close look, as <see cref="details"/> is.</summary>
+		readonly Dictionary<string, double?> textures = new(StringComparer.OrdinalIgnoreCase);
+
+		double? Texture(string path, int side) {
+			string key = DetailKey(path, side);
+			if (!textures.TryGetValue(key, out double? texture))
+				textures[key] = texture = CloseLook.Texture(path, side);
+			return texture;
 		}
 
 		public bool? SameDetail(string a, string b) {
@@ -318,9 +349,44 @@ namespace HEI.Agent {
 			return detail;
 		}
 
-		public bool? SameColors(string a, string b) =>
-			MayRead?.Invoke(a) == false || MayRead?.Invoke(b) == false ? null
-			: Colors(a) is { } x && Colors(b) is { } y ? ColorLook.Difference(x, y, ColorLook.Side) <= ReportBuilder.SameColorsLimit : null;
+		public bool? SameColors(string a, string b) {
+			if (MayRead?.Invoke(a) == false || MayRead?.Invoke(b) == false) return null;
+			if (entries.TryGetValue(a, out FileEntry? ea) && !ea.IsImage && entries.TryGetValue(b, out FileEntry? eb) && !eb.IsImage)
+				return SameVideoColors(ea, eb);
+			return Colors(a) is { } x && Colors(b) is { } y ? ColorLook.Difference(x, y, ColorLook.Side) <= ReportBuilder.SameColorsLimit : null;
+		}
+
+		/// <summary>
+		/// Two videos' colours at the positions both have gray frames at (at most <see cref="VideoColorPositions"/> of them, spread
+		/// over the video), decoded on the processor; null when no position decodes in both.
+		/// </summary>
+		bool? SameVideoColors(FileEntry a, FileEntry b) {
+			List<double> shared = a.grayBytes.Keys.Where(b.grayBytes.ContainsKey).Order().ToList();
+			if (shared.Count == 0) return null;
+			if (shared.Count > VideoColorPositions)
+				shared = Enumerable.Range(0, VideoColorPositions).Select(i => shared[i * (shared.Count - 1) / (VideoColorPositions - 1)]).ToList();
+			return ColorLook.VideoDifference(VideoFrames(a.Path, shared), VideoFrames(b.Path, shared)) is double d ? d <= ReportBuilder.SameColorsLimit : null;
+		}
+
+		/// <summary>How many of a video's positions its colours are compared at: each one is decoded again from the file.</summary>
+		internal const int VideoColorPositions = 4;
+
+		/// <summary>The last two videos' colour frames, by their positions: a set's kept video is asked about with each of its copies in turn.</summary>
+		readonly (string? Key, byte[]?[] Frames)[] videoColors = new (string?, byte[]?[])[2];
+		int videoColorsUsed;
+
+		byte[]?[] VideoFrames(string path, List<double> positions) {
+			string key = path + "\n" + string.Join(",", positions.Select(p => p.ToString("R", System.Globalization.CultureInfo.InvariantCulture)));
+			for (int k = 0; k < videoColors.Length; k++)
+				if (string.Equals(videoColors[k].Key, key, StringComparison.OrdinalIgnoreCase)) {
+					videoColorsUsed = k;
+					return videoColors[k].Frames;
+				}
+			ct.ThrowIfCancellationRequested();
+			videoColorsUsed = 1 - videoColorsUsed;
+			videoColors[videoColorsUsed] = (key, ColorLook.VideoFrames(path, positions));
+			return videoColors[videoColorsUsed].Frames;
+		}
 
 		/// <summary>The last two photos' colour frames (<see cref="ColorLook.Frame"/>): a set's kept photo is asked about with each of its copies in turn.</summary>
 		readonly (string? Path, byte[]? Frame)[] colors = new (string?, byte[]?)[2];
@@ -497,6 +563,11 @@ namespace HEI.Agent {
 		/// (docs/LOOKALIKE-BAR.md, 249 photos): its 1,245 resaves and resizes, against their original or each other, came to
 		/// 4.3 at most; its warm edits to 8.5 at least, and its black-and-white ones to 12.1, but for one of a photo that was
 		/// gray already (0, a plain copy in every pixel).
+		/// Videos too, at four of their gray frames' positions (decoded at 224, 8×8 cells): measured on three 4-second sources
+		/// (a test pattern, a slow pan over a painting, a fractal) with this FFmpeg (2026-12-17), copies resized to half and
+		/// recompressed came to 4.9 at most; a quarter-size one at the lowest quality to 9.7, so it isn't pre-checked. Colour
+		/// edits came to 7.1 at least (saturation 15% up or down, a warmer temperature, a hue turned 8°), black-and-white and
+		/// sepia to 58; only a faint colour balance of the midtones (2 to 6) passed.
 		/// </summary>
 		internal const double SameColorsLimit = 6;
 		/// <summary>
@@ -507,6 +578,14 @@ namespace HEI.Agent {
 		/// their original or each other, kept 0.84 of the detail at least; the blurred copies the close look passed, 0.50 at most.
 		/// </summary>
 		internal const double SameDetailLimit = 0.7;
+		/// <summary>
+		/// Photos: a plain copy also has something for the close look to go on (<see cref="IFingerprints.HasTexture"/>): each of the
+		/// two varies within some block, at the close look's side, by at least this much (0–255). Two different pictures with less,
+		/// whose 32×32 frames match, pass the close look as each other's copy whatever they are: plaster, sand, fog, a plain wall or
+		/// a blank page. Measured on pairs of unrelated noise textures of one tone at 512 (2026-12-17): every pair the close look
+		/// passed had at most 3.2, and from 3.5 on it told them apart. Such a pair stays in the set as look-alikes, never pre-checked.
+		/// </summary>
+		internal const double EvenTextureLimit = 4;
 		/// <summary>
 		/// A file less alike than this to the kept one (the percentage the page shows) is a different
 		/// picture, not a look-alike: it leaves the set. VDF's groups chain (A is like B, B is like C), so
@@ -853,6 +932,14 @@ namespace HEI.Agent {
 						(!hashes.SameDetail(i.Path, keep.Path, () => fingerprints.SameDetail(i.Path, keep.Path)) ||
 						!hashes.SameColors(i.Path, keep.Path, () => fingerprints.SameColors(i.Path, keep.Path))))
 					relation = "edited";
+				// Two pictures too even for any look to tell apart (EvenTextureLimit): alike, but nothing says they're one picture.
+				if (isImage && IsPlainCopy(relation) && relation != "identical" &&
+						!hashes.HasTexture(i.Path, keep.Path, () => fingerprints.HasTexture(i.Path, keep.Path)))
+					relation = "variant";
+				// A video's gray frames don't see its colours either: a black-and-white or colour-graded copy is an edit.
+				if (!isImage && IsPlainCopy(relation) && relation != "identical" &&
+						!hashes.VideoColors(i.Path, keep.Path, () => fingerprints.SameColors(i.Path, keep.Path)))
+					relation = "edited";
 				(int w, int h) = ParseFrameSize(i.FrameSize);
 				bool suggested = IsPlainCopy(relation);
 				// Shown similarity: to the kept file (the AI's cosine where the pixels differ).
@@ -1084,7 +1171,8 @@ namespace HEI.Agent {
 			/// <paramref name="Colors"/>: whether their colours are the same too (<see cref="SameColors"/>), null until asked;
 			/// <paramref name="Detail"/>: whether they're as sharp as each other (<see cref="SameDetail"/>), null until asked.
 			/// </summary>
-			internal sealed record Look(long SizeA, DateTime ModifiedA, long SizeB, DateTime ModifiedB, bool Same, bool? Colors = null, bool? Detail = null);
+			internal sealed record Look(long SizeA, DateTime ModifiedA, long SizeB, DateTime ModifiedB, bool Same, bool? Colors = null, bool? Detail = null,
+				bool? Texture = null);
 
 			readonly Dictionary<string, string?> cache = new(StringComparer.OrdinalIgnoreCase);
 			readonly Dictionary<string, Stored> earlier, now = new(StringComparer.OrdinalIgnoreCase);
@@ -1401,6 +1489,30 @@ namespace HEI.Agent {
 				AlsoSame("detail", a, b, look, close => close.Detail, (close, same) => close with { Detail = same });
 
 			/// <summary>
+			/// The close look had something to go on (<paramref name="look"/>, <see cref="IFingerprints.HasTexture"/>): asked and kept as
+			/// <see cref="SameColors"/> is, of a pair already the same up close. False when it can't be told.
+			/// </summary>
+			public bool HasTexture(string a, string b, Func<bool?> look) =>
+				AlsoSame("texture", a, b, look, close => close.Texture, (close, same) => close with { Texture = same });
+
+			/// <summary>
+			/// Two videos have the same colours (<paramref name="look"/>, <see cref="IFingerprints.SameColors"/>), asked once a pair and
+			/// kept in looks.json under its own key, as a close look is: the next scan reuses the answer while both files are unchanged,
+			/// and on a resting drive takes it on trust. False when it can't be told: no plain copy is claimed whose colours weren't
+			/// compared. Another PC's videos are read as their decoder reads them, as for the scan's frames.
+			/// </summary>
+			public bool VideoColors(string a, string b, Func<bool?> look) {
+				if (string.Compare(a, b, StringComparison.OrdinalIgnoreCase) > 0) (a, b) = (b, a);
+				string key = VideoColorsKey + a + "\n" + b;
+				if (!looked.TryGetValue(key, out bool same))
+					looked[key] = same = LookAt(key, a, b, look);
+				return same;
+			}
+
+			/// <summary>The key a pair of videos' colours are kept under in looks.json, before their paths.</summary>
+			internal const string VideoColorsKey = "video-colors\n";
+
+			/// <summary>
 			/// A further question (<paramref name="what"/>) of a pair already the same up close, its answer kept in that close look
 			/// (<see cref="SameColors"/>); one that can't be told, under its own key beside it (<see cref="UnknownKey"/>).
 			/// </summary>
@@ -1419,7 +1531,7 @@ namespace HEI.Agent {
 				if (!CanRead(a) || !CanRead(b)) return false;
 				if (look() is not bool same) {
 					if (dry) Need(a, b);
-					else if (KeepsUnknown(a, b)) looksNow[unknown] = close with { Same = false, Colors = null, Detail = null };
+					else if (KeepsUnknown(a, b)) looksNow[unknown] = close with { Same = false, Colors = null, Detail = null, Texture = null };
 					return false;
 				}
 				looksNow[a + "\n" + b] = keep(close, same);
