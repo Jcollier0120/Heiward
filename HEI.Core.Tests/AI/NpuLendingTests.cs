@@ -15,6 +15,7 @@
 //
 
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json;
 using HEI.Core.AI;
 
@@ -111,12 +112,16 @@ public sealed class NpuLendingTests : IDisposable {
 			}
 
 			Task turn = Task.Run(() => { using (NpuLock.Acquire(TimeSpan.FromSeconds(10))) { } });
+			// It gives way at its first look, but when that comes is the runner's: on a busy one, Task.Run starts late. So
+			// wait to hear it (up to 30 s, the live entry kept fresh meanwhile as its lender's heartbeat would), not for a
+			// fixed time; then the turn has time to be taken, and mustn't be.
+			for (var waited = Stopwatch.StartNew(); heard.IsEmpty && !turn.IsCompleted && waited.Elapsed < TimeSpan.FromSeconds(30); await Task.Delay(50))
+				File.SetLastWriteTimeUtc(live, DateTime.UtcNow);
 			Assert.NotSame(turn, await Task.WhenAny(turn, Task.Delay(800))); // giving way
 			Assert.Equal([true], heard);
 
 			File.Delete(live);
-			Assert.Same(turn, await Task.WhenAny(turn, Task.Delay(5000)));
-			await turn;
+			await turn.WaitAsync(TimeSpan.FromSeconds(30)); // and goes on
 			Assert.Equal([true, false], heard);
 		}
 		Assert.Empty(Directory.GetFiles(Record, "*.lend"));
