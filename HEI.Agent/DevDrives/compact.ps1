@@ -10,10 +10,13 @@
 #
 #   -Mode SetUp    (Heiward's setup, as administrator, also when it updates these files): builds its helpers (the native
 #                  code, and the services' program, from the files beside it), registers "Get ready", then arms as below.
-#   -Mode Arm      ("Get ready", as SYSTEM, daily; the person's Heiward may start it, nothing more): puts back anything a run
-#                  left undone, measures what each disk can really give back (below), then arms the next shutdown or
-#                  restart if enough could come back and the last run was long enough ago: plans a step for each disk, starts a service for each, and registers the one-time task for
-#                  the next start of Windows.
+#   -Mode Arm      ("Get ready", as SYSTEM, daily; the person's Heiward may start it, nothing more; and Heiward's setup, as
+#                  administrator, when the person chooses how often on its page): puts back anything a run left undone,
+#                  measures what each disk can really give back (below), then arms the next shutdown or restart if enough
+#                  could come back (Arm-Wait: whenever it can, unless the person chose to wait days between runs, or the
+#                  last runs didn't work): plans a step for each disk, starts a service for each, and registers the
+#                  one-time task for the next start of Windows. Turned off on Heiward's page (plan.json's off), it only
+#                  puts back and disarms.
 #   -Mode Shutdown (step <Step>'s service, as SYSTEM, as Windows shuts down or restarts, once everyone has signed out;
 #                  Windows waits for it, and asks the steps one after another): that step's disk: trim its free space
 #                  while attached, detach it, attach it read-only, compact it, detach it, attach it again as Windows had
@@ -81,8 +84,18 @@ $ErrorActionPreference = 'Stop'
 # This job's version. Heiward reads it here and in the copy it carries, and offers to update an older job on this PC
 # (2: a shutdown starts it too; 3: it runs as Windows shuts down or restarts, once everyone has signed out; 4: it goes by
 # what can really come back, its files' blocks that hold no data, and notes that for the page; 5: each step measures its
-# disk before it compacts it, so its trim takes those blocks: 4's steps didn't, and fell back to the file system's trim).
-$JobVersion = 5
+# disk before it compacts it, so its trim takes those blocks: 4's steps didn't, and fell back to the file system's trim;
+# 6: no fixed wait of 3 days between runs, but the person's choice on Heiward's page (whenever enough can come back, at
+# most every 1 to 7 days, or off), and a wait after runs that didn't work).
+$JobVersion = 6
+# How often (plan.json's everyDays and off, which Heiward's setup writes as administrator when the person chooses on its
+# page; read here as data, and range-checked: Plan-Every). A plan of version 1, from an older Heiward, always said 3 days,
+# the fixed wait it had then: none now.
+$MostEveryDays = 7
+$OldEveryDays = 3
+$PlanVersion = 2
+# The most the job waits after runs in a row that didn't work (Back-Off-Days).
+$MostBackOffDays = 7
 $AutoAttach = 'HKLM:\SYSTEM\CurrentControlSet\Control\AutoAttachVirtualDisks'
 # The services Windows waits for as it shuts down, a step each: this and the step's number (HeiwardDevDrives1, 2, ...),
 # all the program built into this folder at setup (service.cs).
@@ -181,11 +194,12 @@ function Load-Plan {
 function Load-State {
 	$s = Read-Json $StateFile
 	if (-not $s) { $s = [pscustomobject]@{} }
-	foreach ($name in 'armedUtc', 'armedBytes', 'armedFiles', 'tries', 'lastRunUtc', 'runs', 'fastStartupWas', 'fastStartupPausedUtc', 'detailsSetUtc', 'detailsWas', 'ranAtShutdownUtc', 'steps', 'run') {
+	foreach ($name in 'armedUtc', 'armedBytes', 'armedFiles', 'tries', 'lastRunUtc', 'misses', 'missedUtc', 'runs', 'fastStartupWas', 'fastStartupPausedUtc', 'detailsSetUtc', 'detailsWas', 'ranAtShutdownUtc', 'steps', 'run') {
 		if (-not ($s.PSObject.Properties.Name -contains $name)) { $s | Add-Member -NotePropertyName $name -NotePropertyValue $null }
 	}
 	if (-not ($s.PSObject.Properties.Name -contains 'blocks')) { $s | Add-Member -NotePropertyName 'blocks' -NotePropertyValue @() }
 	if ($null -eq $s.tries) { $s.tries = 0 }
+	if ($null -eq $s.misses) { $s.misses = 0 }
 	if ($null -eq $s.runs) { $s.runs = @() }
 	return $s
 }
@@ -195,6 +209,69 @@ function Save-State($s) { Write-Json $StateFile $s }
 function Add-Run($s, $run) {
 	$s.runs = @(@($run) + @($s.runs) | Select-Object -First $RunsKept)
 	Save-State $s
+}
+
+# ---------------------------------------------------------------- how often
+
+# The days the job waits after a run before it arms again, as the person chose on Heiward's page (DevDrives.cs's Every):
+# plan.json's everyDays, a whole number from 0 (whenever enough can come back) to $MostEveryDays; anything else counts as
+# the nearest of those. A plan an older Heiward wrote (version 1: every Heiward wrote its version) always said
+# $OldEveryDays, the fixed wait it had then: none now. A plan set to 0 by hand meant none too.
+function Plan-Every($plan) {
+	$days = 0
+	try { $days = [int]$plan.everyDays } catch { $days = 0 }
+	$version = $PlanVersion
+	if ($null -ne $plan.version) { try { $version = [int]$plan.version } catch { $version = $PlanVersion } }
+	if ($version -lt $PlanVersion -and $days -eq $OldEveryDays) { return 0 }
+	return [int][math]::Max(0, [math]::Min($MostEveryDays, $days))
+}
+
+# Turned off on Heiward's page (plan.json's off, true and nothing else): the job neither arms nor runs, set up still.
+function Plan-Off($plan) { return ($plan.off -is [bool]) -and $plan.off }
+
+# How long the job waits after the last of <misses> runs in a row that didn't work (DevDrives.cs's BackOffDays): a day,
+# then 2, 4, and at most $MostBackOffDays. A drive that can't be compacted isn't tried at every shutdown.
+function Back-Off-Days([int]$misses) {
+	if ($misses -le 0) { return 0 }
+	return [int][math]::Min($MostBackOffDays, [math]::Pow(2, [math]::Min($misses - 1, 3)))
+}
+
+function Days-Text([int]$days) { if ($days -eq 1) { return 'a day' } else { return "$days days" } }
+
+# Why the job doesn't arm now, although enough could come back: a run under the person's days ago (Plan-Every), or runs
+# that didn't work lately (Back-Off-Days). Nothing when it may arm.
+function Arm-Wait($plan, $s) {
+	$every = Plan-Every $plan
+	if ($every -gt 0 -and $s.lastRunUtc) {
+		try {
+			if (((Now) - [datetime]::Parse([string]$s.lastRunUtc).ToUniversalTime()).TotalDays -lt $every) { return "the last run was under $(Days-Text $every) ago" }
+		} catch { }
+	}
+	$misses = 0
+	try { $misses = [int]$s.misses } catch { $misses = 0 }
+	if ($misses -gt 0 -and $s.missedUtc) {
+		$wait = Back-Off-Days $misses
+		try {
+			if (((Now) - [datetime]::Parse([string]$s.missedUtc).ToUniversalTime()).TotalDays -lt $wait) {
+				return "$(if ($misses -eq 1) { 'the last run' } else { "the last $misses runs" }) didn't work: it waits $(Days-Text $wait) before trying again"
+			}
+		} catch { }
+	}
+	return $null
+}
+
+# Notes whether <run> worked, for Arm-Wait. One that didn't (it failed, or was given up with nothing won back: out of
+# time, cut short, or Windows never ran it) counts in $s.misses, and the job waits after it; one that worked, or found
+# nothing to do, clears them. One that tries again at the next shutdown or restart, still armed, leaves them as they
+# are: maxTries counts those.
+function Note-Miss($s, $run, [bool]$disarm) {
+	$won = [long]$run.wonBytes -gt 0
+	if ($run.outcome -eq 'failed' -or ($disarm -and -not $won -and ($run.outcome -eq 'stopped' -or $run.outcome -eq 'waited'))) {
+		$s.misses = [int]$s.misses + 1
+		$s.missedUtc = $run.endedUtc
+		Log "that's $([int]$s.misses) run$(if ([int]$s.misses -ne 1) { 's' }) in a row that didn't work: it waits $(Days-Text (Back-Off-Days ([int]$s.misses))) before arming again"
+	}
+	elseif ($run.outcome -eq 'done' -or $run.outcome -eq 'skipped' -or $won) { $s.misses = 0; $s.missedUtc = $null }
 }
 
 # ---------------------------------------------------------------- Fast Startup
@@ -1000,6 +1077,13 @@ function Do-Arm($plan) {
 	$s = Load-State
 	$repair = Repair $plan
 	if ($repair.restored.Count -or $repair.attached.Count) { Log "put back: $(@($repair.restored + $repair.attached) -join ', ')" }
+	# Turned off on Heiward's page: nothing measured or armed, and disarmed if it was (Fast Startup, the detailed status
+	# messages and the services put back). Set up still: choosing how often there turns it back on.
+	if (Plan-Off $plan) {
+		if (Task-Exists $plan.tasks.restart) { Log 'turned off on Heiward''s page: no longer armed'; Disarm $plan $s }
+		else { Log 'turned off on Heiward''s page: nothing to arm'; Sync-FastStartup $s $false; Sync-Details $s $false; Sync-JobService $false }
+		return
+	}
 	$worth = @(Get-Worth $plan (Measure-Attached $plan $s))
 	Save-State $s
 	$armed = Task-Exists $plan.tasks.restart
@@ -1015,10 +1099,8 @@ function Do-Arm($plan) {
 	if ($armed) { Plan-Steps $s $worth; Save-State $s }
 	Sync-JobService $armed
 	if ($armed) { Log 'armed already'; return }
-	if ($s.lastRunUtc -and ((Now) - [datetime]::Parse($s.lastRunUtc).ToUniversalTime()).TotalDays -lt [double]$plan.everyDays) {
-		Log "the last run was under $($plan.everyDays) days ago: waiting"
-		return
-	}
+	$wait = Arm-Wait $plan $s
+	if ($wait) { Log "$($wait): waiting"; return }
 	Arm-Restart $plan $s $worth
 }
 
@@ -1038,6 +1120,14 @@ function Do-Run($plan, [int]$step) {
 	# Started only while armed: armed no longer (not enough to win back since, say), nothing to do.
 	if (-not (Task-Exists $plan.tasks.restart)) { Log "Windows is shutting down (step $step), and nothing is armed"; if ($last) { Sync-JobService $false }; return }
 	if ($step -lt 1 -or $step -gt $steps.Count) { Log "Windows is shutting down: there's no step $step in the plan"; return }
+	# Turned off on Heiward's page since it armed (choosing that disarms at once; this is in case it didn't): no run. What
+	# a run cut short left is put back, and the last step disarms.
+	if (Plan-Off $plan) {
+		Log "Windows is shutting down (step $step), and it's turned off on Heiward's page: no run"
+		if (Test-Path -LiteralPath $RunningFile) { Repair $plan | Out-Null }
+		if ($last) { Disarm $plan $s }
+		return
+	}
 	$script:ShuttingDown = $true
 	if ($s.run -and -not (Fresh $s.run.startedUtc)) { Log "a run that started as Windows shut down at $($s.run.startedUtc) never finished: this is a new one"; $s.run = $null }
 	if (-not $s.run) { Start-Run $plan $s }
@@ -1141,6 +1231,8 @@ function Do-Boot($plan) {
 		if ($s.ranAtShutdownUtc) { $s.ranAtShutdownUtc = $null; Save-State $s }
 		return
 	}
+	# Turned off on Heiward's page while armed: no longer, and no try counted.
+	if (Plan-Off $plan) { Log 'turned off on Heiward''s page: no longer armed'; Disarm $plan $s; return }
 	if ($s.ranAtShutdownUtc) {
 		$s.ranAtShutdownUtc = $null
 		Save-State $s
@@ -1160,6 +1252,7 @@ function Finish-Run($plan, $s, $run, [bool]$disarm) {
 	$run.endedUtc = Iso (Now)
 	try { $run.seconds = [math]::Round(((Now) - [datetime]::Parse([string]$run.startedUtc).ToUniversalTime()).TotalSeconds, 1) } catch { $run.seconds = 0 }
 	if ($run.outcome -ne 'waited') { $s.lastRunUtc = $run.endedUtc }
+	Note-Miss $s $run $disarm
 	Add-Run $s $run
 	Log "run $($run.outcome): $([math]::Round($run.wonBytes / 1GB, 2)) GB won back in $($run.seconds) s$(if ($run.why) { ' (' + $run.why + ')' })"
 	if ($disarm) { Disarm $plan $s }

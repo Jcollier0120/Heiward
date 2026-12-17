@@ -630,6 +630,8 @@ body > .titlebar { box-sizing: border-box; width: 100%; max-width: 1704px; margi
 .devdrives-card p { margin: 0; }
 .devdrives-offer { font-weight: 600; font-size: 14px; }
 .devdrives-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+/* How often it wins back space, once it's on. */
+.devdrives-every { font-size: 13px; }
 /* Opened from its tile, Settings or the Developer area: the card glows once, so the eye lands on it. */
 .devdrives-card.is-asked { animation: dd-asked 1.8s ease-out 1; }
 @keyframes dd-asked { from { box-shadow: 0 0 0 3px var(--accent); } to { box-shadow: 0 0 0 3px transparent; } }

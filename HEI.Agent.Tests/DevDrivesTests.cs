@@ -253,13 +253,24 @@ public sealed class DevDrivesTests {
 	}
 
 	[Fact]
-	public void AfterARun_TheNextWaitsItsDays() {
+	public void AfterARun_TheNextWaitsNothing_UnlessThePersonChoseDays() {
 		var plan = new DevDrivesPlan { Disks = [@"C:\Dev Data.vhdx"] };
-		var state = new DevDrivesState { LastRunUtc = Now.AddDays(-1) };
-		Assert.Equal(Now.AddDays(2), Look([], plan, state).WaitsUntilUtc);
+		var state = new DevDrivesState { LastRunUtc = Now.AddHours(-1) };
+		// The default (the owner, 2026-12-17): no wait, whenever enough can come back.
+		Assert.Equal(0, plan.EveryDays);
+		Assert.Null(Current(plan, state).WaitsUntilUtc);
+		// The person's days, from the last run.
+		plan.EveryDays = 3;
+		state.LastRunUtc = Now.AddDays(-1);
+		Assert.Equal(Now.AddDays(2), Current(plan, state).WaitsUntilUtc);
+		Assert.False(Current(plan, state).WaitsAfterMiss);
 		state.LastRunUtc = Now.AddDays(-4);
-		Assert.Null(Look([], plan, state).WaitsUntilUtc);
+		Assert.Null(Current(plan, state).WaitsUntilUtc);
 	}
+
+	/// <summary>A look with this Heiward's job set up (version 6 on: it goes by the card's choice).</summary>
+	static DevDrives.Look Current(DevDrivesPlan plan, DevDrivesState? state = null, IReadOnlyList<VirtualDisk>? disks = null) =>
+		new(disks ?? [], plan, state, false, new DevDrivesNotes(), Now, DevDrives.JobVersion, DevDrives.JobVersion);
 
 	[Fact]
 	public void ARunsNotification_SaysWhatCameBack_OrWhyNot() {

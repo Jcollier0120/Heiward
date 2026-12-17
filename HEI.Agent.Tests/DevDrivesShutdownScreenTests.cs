@@ -47,7 +47,8 @@ public sealed class DevDrivesShutdownScreenTests {
 	static readonly string[] Wanted = ["Now", "Iso", "Log", "Same", "Read-Json", "Write-Json", "Load-State", "Save-State", "Add-Run",
 		"Get-Details", "Show-Details", "Hide-Details", "Sync-Details", "Get-Rate", "Estimate-Seconds", "Time-Text", "Step-Line", "Disk-Name",
 		"Describe-Disk", "Plan-Steps", "Step-Seconds", "Name-Next", "Test-SignedIn", "Test-OutOfTime", "Fresh", "Do-Run", "Start-Run",
-		"Finish-Shutdown", "Finish-Run", "Do-Boot", "Is-JobService", "Get-Order", "Sync-Order", "Trim-Free"];
+		"Finish-Shutdown", "Finish-Run", "Do-Boot", "Is-JobService", "Get-Order", "Sync-Order", "Trim-Free",
+		"Plan-Off", "Note-Miss", "Back-Off-Days", "Days-Text"];
 
 	/// <summary>
 	/// Runs <paramref name="steps"/> in Windows PowerShell with compact.ps1's own variables and the functions above, from

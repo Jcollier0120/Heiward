@@ -46,7 +46,11 @@ namespace HEI.Agent {
 
 	/// <summary>The job's plan.json (<see cref="DevDrives"/>): written by Heiward's setup, read by compact.ps1.</summary>
 	sealed class DevDrivesPlan {
-		public int Version { get; set; } = 1;
+		/// <summary>
+		/// <see cref="DevDrives.PlanVersion"/> as this Heiward writes it (its <see cref="EveryDays"/> is the person's choice);
+		/// 1 from an older one, whose <see cref="EveryDays"/> was always 3, the fixed wait it had then (<see cref="DevDrives.Every"/>).
+		/// </summary>
+		public int Version { get; set; } = DevDrives.PlanVersion;
 		/// <summary>The disks the person said yes to: the only ones the job touches.</summary>
 		public List<string> Disks { get; set; } = new();
 		/// <summary>The accounts (SIDs) that may read the job's tasks, and start "Get ready".</summary>
@@ -57,7 +61,13 @@ namespace HEI.Agent {
 		public long LowHostWorthBytes { get; set; } = DevDrives.LowHostWorthBytes;
 		public double LowHostPercent { get; set; } = DevDrives.LowHostPercent;
 		public long MinDiskBytes { get; set; } = DevDrives.MinDiskBytes;
+		/// <summary>
+		/// The days the job waits after a run before it arms again, as the person chose on the card: 0 (whenever enough can
+		/// come back) to <see cref="DevDrives.MostEveryDays"/>. Read through <see cref="DevDrives.Every"/>, as the job reads it.
+		/// </summary>
 		public int EveryDays { get; set; } = DevDrives.EveryDays;
+		/// <summary>The person turned winning back space off on the card: the job neither arms nor runs, and stays set up (job version 6 on).</summary>
+		public bool Off { get; set; }
 		public int MaxTries { get; set; } = DevDrives.MaxTries;
 		public DevDrivesTasks Tasks { get; set; } = new();
 		public DateTime? SetUpUtc { get; set; }
@@ -76,6 +86,9 @@ namespace HEI.Agent {
 		public List<string>? ArmedFiles { get; set; }
 		public int Tries { get; set; }
 		public DateTime? LastRunUtc { get; set; }
+		/// <summary>Runs in a row that didn't work (job version 6 on): the job waits <see cref="DevDrives.BackOffDays"/> after the last (<see cref="MissedUtc"/>).</summary>
+		public int Misses { get; set; }
+		public DateTime? MissedUtc { get; set; }
 		/// <summary>Newest first.</summary>
 		public List<DevDrivesRun> Runs { get; set; } = new();
 		/// <summary>Fast Startup's value (HiberbootEnabled) before the job paused it while armed; null while it hasn't.</summary>
@@ -158,7 +171,8 @@ namespace HEI.Agent {
 	/// Startup while it waits, so that a shutdown is a whole one. compact.ps1 trims
 	/// each approved disk's free space, detaches it, compacts it read-only and attaches it again as Windows had it, with
 	/// the same volumes at the same letters. It does nothing until the person turns it on, touches only the disks they saw
-	/// and said yes to, runs only when enough would come back, and at most every <see cref="EveryDays"/> days.
+	/// and said yes to, and runs only when enough would come back: whenever it can, or at most every 1 to 7 days, or not at
+	/// all, as they choose on the card (<see cref="SetEvery"/>); and after a run that didn't work, not for a while (<see cref="BackOffDays"/>).
 	/// </summary>
 	static class DevDrives {
 		/// <summary>What a run must be able to win back, on one host drive, to be worth a restart's minute.</summary>
@@ -168,7 +182,17 @@ namespace HEI.Agent {
 		public const double LowHostPercent = 15;
 		/// <summary>A disk with less to give back than this is left alone.</summary>
 		public const long MinDiskBytes = 1L << 30;
-		public const int EveryDays = 3, MaxTries = 3;
+		/// <summary>
+		/// The days between runs unless the person chooses more on the card: none, whenever enough can come back (the owner,
+		/// 2026-12-17: "attempt it as necessary"). At most <see cref="MostEveryDays"/>. Before job version 6 the wait was
+		/// always <see cref="OldEveryDays"/>, and plans said so (<see cref="Every"/>).
+		/// </summary>
+		public const int EveryDays = 0, MostEveryDays = 7, OldEveryDays = 3;
+		/// <summary>The plan as this Heiward writes it: 2, its everyDays the person's choice (<see cref="DevDrivesPlan.Version"/>).</summary>
+		public const int PlanVersion = 2;
+		public const int MaxTries = 3;
+		/// <summary>The most the job waits after runs in a row that didn't work (<see cref="BackOffDays"/>).</summary>
+		public const int MostBackOffDays = 7;
 		public const string ReadyTask = @"\Heiward\Dev Drives\Get ready", RestartTask = @"\Heiward\Dev Drives\At the next restart";
 		/// <summary>The job's services, this and a step's number (compact.ps1's $ServiceName), which Windows waits for one after another as it shuts down.</summary>
 		public const string ServiceName = "HeiwardDevDrives";
@@ -245,6 +269,38 @@ namespace HEI.Agent {
 			return chosen.OrderByDescending(d => Can(d, measured)).ToList();
 		}
 
+		// ---------------------------------------------------------------- how often (the card's setting)
+
+		/// <summary>
+		/// The days the job waits after a run before it arms again, as job version 6 on reads the plan (compact.ps1's
+		/// Plan-Every): its everyDays, 0 to <see cref="MostEveryDays"/>; but a plan an older Heiward wrote (version 1) always
+		/// said <see cref="OldEveryDays"/>, the fixed wait it had then, which is none now. A plan set to 0 by hand meant none too.
+		/// </summary>
+		internal static int Every(DevDrivesPlan plan) =>
+			plan.Version < PlanVersion && plan.EveryDays == OldEveryDays ? 0 : Math.Clamp(plan.EveryDays, 0, MostEveryDays);
+
+		/// <summary>The plan as this Heiward writes it: version 1's fixed wait read as none (<see cref="Every"/>), and its version raised.</summary>
+		internal static DevDrivesPlan Migrated(DevDrivesPlan plan) {
+			plan.EveryDays = Every(plan);
+			plan.Version = Math.Max(plan.Version, PlanVersion);
+			return plan;
+		}
+
+		/// <summary>
+		/// How long the job waits after the last of <paramref name="misses"/> runs in a row that didn't work (failed, or
+		/// given up with nothing won back) before it arms again (compact.ps1's Back-Off-Days): a day, then 2, 4, and at most
+		/// <see cref="MostBackOffDays"/>. A drive that can't be compacted isn't tried at every shutdown.
+		/// </summary>
+		internal static int BackOffDays(int misses) => misses <= 0 ? 0 : Math.Min(MostBackOffDays, 1 << Math.Min(misses - 1, 3));
+
+		/// <summary>The card's choice, as <c>hei devdrives --every</c> takes it: "off", or 0 (whenever enough can come back) to <see cref="MostEveryDays"/> days; null for anything else.</summary>
+		internal static (bool Off, int Days)? ParseEvery(string? value) =>
+			value?.Trim().ToLowerInvariant() switch {
+				"off" => (true, 0),
+				{ } v when int.TryParse(v, NumberStyles.None, CultureInfo.InvariantCulture, out int days) && days <= MostEveryDays => (false, days),
+				_ => null,
+			};
+
 		// ---------------------------------------------------------------- the job's files
 
 		static T? Read<T>(string name) where T : class {
@@ -317,8 +373,30 @@ namespace HEI.Agent {
 			public long WorthBytes => Plan != null ? Worth.Sum(d => Can(d, Measures)) : Offer.Sum(d => d.SlackBytes);
 			public bool Armed => State?.ArmedUtc != null;
 			public DevDrivesRun? LastRun => State?.Runs.FirstOrDefault(r => r.Outcome != "waited") ?? State?.Runs.FirstOrDefault();
-			/// <summary>The next run may be armed from then (a run went less than <see cref="DevDrivesPlan.EveryDays"/> days ago); null when now.</summary>
-			public DateTime? WaitsUntilUtc => State?.LastRunUtc is { } last && last.AddDays(Rules.EveryDays) > NowUtc ? last.AddDays(Rules.EveryDays) : null;
+			/// <summary>
+			/// The job set up here goes by the card's choice (version 6 on): how often, or off, and a wait after runs that
+			/// didn't work. An older one waits its plan's everyDays as written, and can't be off: choosing on the card updates it too.
+			/// </summary>
+			public bool FollowsChoice => Plan != null && Version >= 6;
+			/// <summary>Turned off on the card: the job neither arms nor runs, set up still.</summary>
+			public bool Off => FollowsChoice && Plan!.Off;
+			/// <summary>The days the job waits after a run before it arms again (0: whenever enough can come back), as the job set up here reads its plan.</summary>
+			public int EveryDays => Plan == null ? DevDrives.EveryDays : FollowsChoice ? Every(Plan) : Math.Max(0, Plan.EveryDays);
+			/// <summary>From when the job waits after runs that didn't work (version 6 on: <see cref="BackOffDays"/>); null when it doesn't.</summary>
+			DateTime? BackOffUntilUtc => FollowsChoice && State is { Misses: > 0, MissedUtc: { } missed } s ? missed.AddDays(BackOffDays(s.Misses)) : null;
+			/// <summary>
+			/// The next run may be armed from then: a run went less than <see cref="EveryDays"/> days ago, or the last didn't
+			/// work (<see cref="BackOffDays"/>); null when now.
+			/// </summary>
+			public DateTime? WaitsUntilUtc {
+				get {
+					DateTime? every = EveryDays > 0 && State?.LastRunUtc is { } last ? last.AddDays(EveryDays) : null;
+					DateTime? until = BackOffUntilUtc is { } back && (every == null || back > every) ? back : every;
+					return until > NowUtc ? until : null;
+				}
+			}
+			/// <summary>The wait is the one after a run that didn't work, not the person's days.</summary>
+			public bool WaitsAfterMiss => WaitsUntilUtc is { } until && until == BackOffUntilUtc;
 			/// <summary>An approved disk isn't attached although Windows attaches it (or a run stopped mid-disk): the job puts it back.</summary>
 			public bool Missing => Plan != null && (Running || Plan.Disks.Any(f => !Disks.Any(d => d.File.Equals(f, StringComparison.OrdinalIgnoreCase)) && AutoAttached(f)));
 			/// <summary>
@@ -404,10 +482,18 @@ namespace HEI.Agent {
 				// disks' blocks holding no data) once the job measures; before, the most it could be.
 				worthBytes = look.WorthBytes,
 				measured = look.Measures,
-				thresholds = new { worthBytes = look.Rules.WorthBytes, lowHostWorthBytes = look.Rules.LowHostWorthBytes, lowHostPercent = look.Rules.LowHostPercent, everyDays = look.Rules.EveryDays },
+				thresholds = new { worthBytes = look.Rules.WorthBytes, lowHostWorthBytes = look.Rules.LowHostWorthBytes, lowHostPercent = look.Rules.LowHostPercent, everyDays = look.EveryDays },
+				// How often, as the card's setting shows it: off (the job set up, neither arming nor running), or the days it
+				// waits after a run before it arms again (0: whenever enough can come back).
+				off = look.Off,
+				everyDays = look.EveryDays,
+				// The job set up here goes by that choice; an older one waits its fixed days, and choosing updates it too.
+				followsChoice = look.FollowsChoice,
 				armed = look.Armed,
 				armedBytes = look.Armed ? look.State?.ArmedBytes : null,
-				waitsUntilUtc = look.Plan != null && !look.Armed ? look.WaitsUntilUtc : null,
+				waitsUntilUtc = look.Plan != null && !look.Armed && !look.Off ? look.WaitsUntilUtc : null,
+				// That wait follows a run that didn't work (a day, then longer), not the person's days.
+				waitsAfterMiss = look.Plan != null && !look.Armed && !look.Off && look.WaitsAfterMiss,
 				running = look.Running,
 				// A shutdown starts it too (the job set up here, or the one turning it on sets up); else a restart only.
 				atShutdown = look.AtShutdown,
@@ -445,11 +531,13 @@ namespace HEI.Agent {
 			DevDrivesRun? last = look.LastRun;
 			return new {
 				on = look.Plan != null,
+				off = look.Off,
+				everyDays = look.EveryDays,
 				worthBytes = look.WorthBytes,
 				measured = look.Measures,
 				armed = look.Armed,
 				armedBytes = look.Armed ? look.State?.ArmedBytes : null,
-				waitsUntilUtc = look.Plan != null && !look.Armed ? look.WaitsUntilUtc : null,
+				waitsUntilUtc = look.Plan != null && !look.Armed && !look.Off ? look.WaitsUntilUtc : null,
 				lastRun = last == null ? null : new { endedUtc = last.EndedUtc, at = AtOf(last), outcome = last.Outcome, why = last.Why, wonBytes = last.WonBytes, seconds = last.Seconds },
 			};
 		}
@@ -471,7 +559,8 @@ namespace HEI.Agent {
 			}
 			if (look.Missing)
 				warnings.Add($"{WarningPrefix}a drive Heiward compacts isn't attached as it was. Heiward puts it back within the hour; else restart the PC.");
-			if (look.LastRun is { Outcome: "failed" } failed && failed.EndedUtc is { } ended && look.NowUtc - ended < TimeSpan.FromDays(look.Rules.EveryDays + 1))
+			// A failed run: for two days, or a day longer than the person's days between runs.
+			if (look.LastRun is { Outcome: "failed" } failed && failed.EndedUtc is { } ended && look.NowUtc - ended < TimeSpan.FromDays(Math.Max(look.EveryDays, 1) + 1))
 				warnings.Add($"{WarningPrefix}winning back space as Windows {(AtOf(failed) == "shutdown" ? "shut down" : "started")} on {ended.ToLocalTime():d MMM HH:mm} didn't work: {failed.Why}");
 			return warnings;
 		}
@@ -516,10 +605,10 @@ namespace HEI.Agent {
 				}
 				return;
 			}
+			// Turned off on the card: asked only to put a drive back, or to disarm (the choice disarms at once; this is if that didn't).
 			bool due = look.Missing
-				|| (!look.Armed && look.Worth.Count > 0 && look.WaitsUntilUtc == null)
-				|| (look.Armed && look.Worth.Count == 0)
-				|| look.Unmeasured;
+				|| (look.Armed && (look.Off || look.Worth.Count == 0))
+				|| (!look.Off && ((!look.Armed && look.Worth.Count > 0 && look.WaitsUntilUtc == null) || look.Unmeasured));
 			if (due && (look.Missing || notes.AskedUtc is not { } asked || look.NowUtc - asked >= AskEvery || asked > look.NowUtc)) {
 				notes.AskedUtc = look.NowUtc;
 				notes.Save();
@@ -563,7 +652,7 @@ namespace HEI.Agent {
 		static readonly object pendingLock = new();
 		static (string What, Process Process)? pending;
 
-		/// <summary>"on", "off" or "update" while the page's request waits for the Windows prompt and the setup; else null.</summary>
+		/// <summary>"on", "off", "update" or "every" while the page's request waits for the Windows prompt and the setup; else null.</summary>
 		public static string? Pending() {
 			lock (pendingLock) {
 				if (pending is not { } p) return null;
@@ -575,23 +664,29 @@ namespace HEI.Agent {
 				pending = null;
 				measured = null;
 				p.Process.Dispose();
-				string doing = p.What == "update" ? "Updating it" : "Turning it " + p.What;
+				string doing = Doing(p.What);
 				Noted(code == 0 ? null : $"{doing} didn't work. Nothing else changed.");
 				AgentPaths.AppendLog($"Dev Drives: {doing.ToLowerInvariant()} {(code == 0 ? "done" : "failed: exit " + code)}");
 				return null;
 			}
 		}
 
+		/// <summary>"Updating it", "Turning it on", "Changing how often it runs": what the page's request is doing.</summary>
+		static string Doing(string what) => what switch { "update" => "Updating it", "every" => "Changing how often it runs", _ => "Turning it " + what };
+
 		/// <summary>
 		/// The page's Turn on or Turn off: starts <c>hei devdrives --on</c> (with this account and the disks the card shows)
-		/// or <c>--off</c> as administrator, which Windows asks the person about; its Update it, <c>--update</c>. Null when it
-		/// started, else why not.
+		/// or <c>--off</c> as administrator, which Windows asks the person about; its Update it, <c>--update</c>; its choice of
+		/// how often (<paramref name="every"/>: "off", or 0 to 7 days), <c>--every</c>. Null when it started, else why not.
 		/// </summary>
-		public static string? Start(bool on, bool update = false) {
+		public static string? Start(bool on, bool update = false, string? every = null) {
 			lock (pendingLock) {
-				if (pending != null && Pending() != null) return pending.Value.What == "update" ? "Heiward is updating it already." : "Heiward is turning it " + pending.Value.What + " already.";
-				var args = new List<string> { "devdrives", update ? "--update" : on ? "--on" : "--off" };
-				if (on && !update) {
+				if (pending != null && Pending() != null) return "Heiward is busy with it already: " + Doing(pending.Value.What).ToLowerInvariant() + ".";
+				if (every != null && ParseEvery(every) == null) return "Choose Off, or 0 to " + MostEveryDays + " days.";
+				var args = new List<string> { "devdrives" };
+				if (every != null) { args.Add("--every"); args.Add(every.Trim().ToLowerInvariant()); }
+				else args.Add(update ? "--update" : on ? "--on" : "--off");
+				if (on && !update && every == null) {
 					Look look = Now();
 					var disks = look.Offer.Count > 0 ? look.Offer : look.Disks.Where(d => d.SlackBytes >= look.Rules.MinDiskBytes).ToList();
 					if (disks.Count == 0) return "No Dev Drive holds enough it doesn't use to be worth it now.";
@@ -603,7 +698,7 @@ namespace HEI.Agent {
 					foreach (string a in args) psi.ArgumentList.Add(a);
 					Process? p = Process.Start(psi);
 					if (p == null) return "Windows didn't start it.";
-					pending = (update ? "update" : on ? "on" : "off", p);
+					pending = (every != null ? "every" : update ? "update" : on ? "on" : "off", p);
 					return null;
 				}
 				catch (Win32Exception e) when (e.NativeErrorCode == 1223) { return "Windows asked for permission, and it wasn't given: nothing changed."; }
@@ -639,14 +734,16 @@ namespace HEI.Agent {
 					Directory.CreateDirectory(dir);
 				}
 				WriteJobFiles();
-				DevDrivesPlan plan = Read<DevDrivesPlan>("plan.json") ?? new DevDrivesPlan();
+				// An older Heiward's plan, its fixed wait read as none (Migrated); and turned on, it isn't off.
+				DevDrivesPlan plan = Migrated(Read<DevDrivesPlan>("plan.json") ?? new DevDrivesPlan());
+				plan.Off = false;
 				plan.Disks = plan.Disks.Concat(disks).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 				plan.Users = plan.Users.Concat(users.Where(u => UserSid.IsMatch(u))).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 				var exes = new List<string> { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Heiward", "hei.exe") };
 				if (Environment.ProcessPath is { } self && !DevBuild.Current) exes.Add(self);
 				plan.Heiward = plan.Heiward.Concat(exes).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 				plan.SetUpUtc = DateTime.UtcNow;
-				File.WriteAllText(Path.Combine(Folder, "plan.json"), JsonSerializer.Serialize(plan, AgentConfig.Json));
+				WritePlan(plan);
 			}
 			catch (Exception e) when (e is IOException or UnauthorizedAccessException) { say("Couldn't write the job's files: " + e.Message); return 1; }
 			int rc = RunScript("SetUp", say);
@@ -659,22 +756,59 @@ namespace HEI.Agent {
 			foreach (string name in new[] { "VhdNative.cs", "service.cs", "compact.ps1" }) File.WriteAllBytes(Path.Combine(Folder, name), Resource(name));
 		}
 
+		/// <summary>The job's plan.json, as compact.ps1 reads it (in <see cref="Folder"/>, which only administrators can change).</summary>
+		static void WritePlan(DevDrivesPlan plan) => File.WriteAllText(Path.Combine(Folder, "plan.json"), JsonSerializer.Serialize(plan, AgentConfig.Json));
+
 		/// <summary>
 		/// <c>hei devdrives --update</c>, as administrator: puts this Heiward's job in place of an older one set up here,
-		/// keeping its plan (the disks said yes to) and its state, then runs its SetUp again (the tasks, and arming as
-		/// before). The files in <see cref="Folder"/> are written only by an administrator: a newer Heiward can't update them
-		/// by itself. 0 when done.
+		/// keeping its plan (the disks said yes to; an older Heiward's fixed wait read as none: <see cref="Migrated"/>) and its
+		/// state, then runs its SetUp again (the tasks, and arming as before). The files in <see cref="Folder"/> are written
+		/// only by an administrator: a newer Heiward can't update them by itself. 0 when done.
 		/// </summary>
 		public static int Update(Action<string> say) {
 			if (!Elevated()) { say("Updating it needs administrator rights: Heiward's page asks Windows for them."); return 2; }
-			if (Plan() == null) { say("It's off: turning it on sets up this Heiward's job."); return 1; }
+			if (Plan() is not { } plan) { say("It's off: turning it on sets up this Heiward's job."); return 1; }
 			try {
 				if ((File.GetAttributes(Folder) & FileAttributes.ReparsePoint) != 0) { say($"{Folder} is a link: Heiward won't write there."); return 1; }
 				WriteJobFiles();
+				WritePlan(Migrated(plan));
 			}
 			catch (Exception e) when (e is IOException or UnauthorizedAccessException) { say("Couldn't write the job's files: " + e.Message); return 1; }
 			int rc = RunScript("SetUp", say);
-			if (rc == 0) say("Updated: it runs as Windows shuts down or restarts now, once you've signed out.");
+			if (rc == 0) say("Updated: it runs as Windows shuts down or restarts now, once you've signed out, " + EveryWords(plan) + ".");
+			return rc;
+		}
+
+		/// <summary>"whenever enough can come back", "at most every 3 days", "turned off": how often the plan says the job runs.</summary>
+		internal static string EveryWords(DevDrivesPlan plan) => plan.Off ? "turned off" : Every(plan) switch {
+			0 => "whenever enough can come back",
+			1 => "at most once a day",
+			int days => $"at most every {days} days",
+		};
+
+		/// <summary>
+		/// <c>hei devdrives --every</c>, as administrator: the card's choice of how often (<paramref name="value"/>: "off", or
+		/// 0, whenever enough can come back, to <see cref="MostEveryDays"/> days), written in the plan, which only
+		/// administrators can change and the job reads as data (range-checked: compact.ps1's Plan-Every). Then the job goes
+		/// by it at once (its Arm: armed, or disarmed when off); an older job set up here is updated first, so that it does.
+		/// Off keeps the job set up: choosing a number again turns it back on. 0 when done.
+		/// </summary>
+		public static int SetEvery(string value, Action<string> say) {
+			if (!Elevated()) { say("Changing it needs administrator rights: Heiward's page asks Windows for them."); return 2; }
+			if (ParseEvery(value) is not { } choice) { say($"Choose off, or 0 (whenever enough can come back) to {MostEveryDays} days."); return 1; }
+			var (off, days) = choice;
+			if (Plan() is not { } plan) { say("It isn't turned on: turning it on sets it up."); return 1; }
+			bool older = (InstalledJobVersion() ?? 1) < JobVersion;
+			try {
+				if ((File.GetAttributes(Folder) & FileAttributes.ReparsePoint) != 0) { say($"{Folder} is a link: Heiward won't write there."); return 1; }
+				if (older) WriteJobFiles();
+				Migrated(plan).Off = off;
+				if (!off) plan.EveryDays = days;
+				WritePlan(plan);
+			}
+			catch (Exception e) when (e is IOException or UnauthorizedAccessException) { say("Couldn't write the job's plan: " + e.Message); return 1; }
+			int rc = RunScript(older ? "SetUp" : "Arm", say);
+			if (rc == 0) say((off ? "Turned off: it stays set up, and choosing how often turns it back on." : "It wins back space " + EveryWords(plan) + ".") + (older ? " The job was updated too." : ""));
 			return rc;
 		}
 
