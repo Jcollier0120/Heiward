@@ -2,6 +2,20 @@
 
 Each version of Heiward, newest first: what's new, what changed, and what to do before updating.
 
+## 1.12.11
+
+**Heiward's walkthrough video and screenshots now show real photos and videos.**
+
+### What changed
+
+- A set of video copies is now called "Copies of one video", not "Copies of one picture".
+- The demo PC behind Heiward's screenshots and walkthrough can show real, freely licensed photos and video frames in place of drawn pictures: trip photos that look alike, edited copies, and video copies with a frame from each video.
+- The walkthrough now opens on look-alike photos, then shows video copies on a USB drive (a family video, and a film's 720p copy) before a folder of copies to clean up, Dev Drives and the Developer area.
+
+### Before you update
+
+- Nothing: it updates itself as usual.
+
 ## 1.12.10
 
 **The Dev Drives job no longer waits 3 days between runs: it wins back space whenever enough can come back. The card lets you choose to wait up to a week between runs, or turn it off.**
