@@ -64,6 +64,8 @@ namespace HEI.CLI.Commands {
 			}
 			if (needNpu) {
 				Console.Error.WriteLine($"[scan] Downloading the NPU pack ({HEI.Core.AI.NpuComponents.PackDescription}) to '{HEI.Core.AI.AiComponents.AiFolder}'...");
+				if (HEI.Core.AI.NpuComponents.PackLicenseName is string license)
+					Console.Error.WriteLine($"[scan] Its libraries come under their maker's own terms, the {license}: downloading and using them accepts it.");
 				try {
 					await HEI.Core.AI.NpuComponents.DownloadAsync(progress, ct);
 					Console.Error.WriteLine("[scan] NPU pack ready.");

@@ -62,6 +62,33 @@ public sealed class SetupStepsTests {
 		Assert.DoesNotContain(">NPU</text>", svg, StringComparison.Ordinal);
 	}
 
+	/// <summary>The NPU card's words and links, for the given setup state, built with a stand-in for the page's elements.</summary>
+	static (string Text, string Links) NpuCard(string setup) {
+		var js = new Engine();
+		js.Execute("""
+			function el(tag, cls, text) { return { parts: text != null ? [text] : [], append(...xs) { this.parts.push(...xs); } }; }
+			function icon() { return el('svg'); }
+			function outLink(text, href) { const a = el('a', null, text); a.href = href; return a; }
+			const flat = (n) => typeof n === 'string' ? n : n.parts.map(flat).join(' ');
+			const links = (n) => typeof n === 'string' ? [] : (n.href ? [n.href] : []).concat(...n.parts.map(links));
+			""");
+		js.Execute(ThePage.Function(Script, "npuFound"));
+		js.Execute($"var card = npuFound({setup});");
+		return (js.Evaluate("flat(card)").AsString(), js.Evaluate("links(card).join(' ')").AsString());
+	}
+
+	[Fact]
+	public void TheNPUsOwnTerms_AreNamedAndLinked_BeforeSetupDownloadsThem() {
+		var (text, links) = NpuCard("{ npuName: 'Qualcomm Hexagon NPU', npuHardware: '', npuLicense: 'Qualcomm AI Stack License' }");
+		Assert.Contains("Qualcomm AI Stack License", text, StringComparison.Ordinal);
+		Assert.Contains("whichever device you pick", text, StringComparison.Ordinal);
+		Assert.Contains("which setting up Heiward accepts", text, StringComparison.Ordinal);
+		Assert.Equal("/npu-license.pdf", links);
+		var (none, noLinks) = NpuCard("{ npuName: 'Intel AI Boost NPU', npuHardware: '', npuLicense: null }");
+		Assert.DoesNotContain("terms", none, StringComparison.Ordinal);
+		Assert.Equal("", noLinks);
+	}
+
 	[Fact]
 	public void GameAndDeveloperMode_AreAsked_UnlessManorDecidesThem() {
 		string modes = ThePage.Function(Script, "setupModes");

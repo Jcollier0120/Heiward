@@ -2315,6 +2315,13 @@ function npuFound(setup) {
   if (setup.npuHardware) text.append(el('div', 'muted small', setup.npuHardware));
   text.append(el('div', 'muted small', 'Heiward runs its AI matching on it: the NPU is built for this work, uses far less power than ' +
     'the graphics card or the processor, and leaves them free for you.'));
+  // Its pack's own terms (Qualcomm's), named before the install downloads it, which it does whichever device is picked.
+  if (setup.npuLicense) {
+    const terms = el('div', 'muted small', 'Setup downloads its maker\'s libraries for it, whichever device you pick. ' +
+      'They come under their own terms, the ');
+    terms.append(outLink(setup.npuLicense, '/npu-license.pdf'), ', which setting up Heiward accepts.');
+    text.append(terms);
+  }
   card.append(icon('chip', 'setup-found-icon'), text);
   return card;
 }
