@@ -95,23 +95,38 @@ public sealed class DemoModeTests : IClassFixture<DemoModeTests.Demo> {
 	}
 
 	/// <summary>
-	/// What would say whose PC this is: the account's name and folders, the PC's name, the temp folder (the demo's data folder
-	/// is in it), this checkout, and the drives' own names (but for the made-up PC's: Windows, Media and Backup).
+	/// What would say whose PC this is, each with what it is: the account's name and folders, the PC's name, the temp folder
+	/// (the demo's data folder is in it), this checkout, and the drives' own names. But for the names that say nothing of
+	/// whose PC it is, because they are words the demo says of its own: the made-up PC's drives (Windows, Media and Backup),
+	/// and Temp, which GitHub's Windows runners call their D: drive and the page says of its own things (the Temp folder,
+	/// developer files of the "temp" kind, the tempUntouchedDays setting).
 	/// </summary>
-	List<string> ThisPc() {
-		var found = new List<string> {
-			Environment.UserName, Environment.MachineName, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-			Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Path.GetTempPath().TrimEnd('\\'), demo.Temp,
-			AppContext.BaseDirectory.TrimEnd('\\'), Environment.CurrentDirectory,
+	List<(string What, string Value)> ThisPc() {
+		var found = new List<(string What, string Value)> {
+			("the account's name", Environment.UserName), ("the PC's name", Environment.MachineName),
+			("the account's folder", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)),
+			("the account's local app data", Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)),
+			("the temp folder", Path.GetTempPath().TrimEnd('\\')), ("the demo's temp folder", demo.Temp),
+			("the tests' folder", AppContext.BaseDirectory.TrimEnd('\\')), ("the current folder", Environment.CurrentDirectory),
 		};
 		foreach (DriveInfo d in DriveInfo.GetDrives()) {
 			try {
-				if (d.IsReady && d.VolumeLabel is { Length: >= 3 } label && label is not ("Windows" or "Media" or "Backup")) found.Add(label);
+				if (d.IsReady && d.VolumeLabel is { Length: >= 3 } label && label is not ("Windows" or "Media" or "Backup" or "Temp"))
+					found.Add(($"the label of drive {d.Name.TrimEnd('\\')}", label));
 			}
 			catch (IOException) { }
 			catch (UnauthorizedAccessException) { }
 		}
-		return found.Where(s => s.Length >= 3).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+		return found.Where(f => f.Value.Length >= 3).DistinctBy(f => f.Value, StringComparer.OrdinalIgnoreCase).ToList();
+	}
+
+	/// <summary>Fails, naming the string and what of this PC it holds, if any of <paramref name="strings"/> holds something of <see cref="ThisPc"/>.</summary>
+	void HoldsNothingOfThisPc(string where, IEnumerable<string> strings) {
+		var all = strings.ToList();
+		foreach (var (what, mine) in ThisPc()) {
+			string? hit = all.FirstOrDefault(s => s.Contains(mine, StringComparison.OrdinalIgnoreCase));
+			Assert.True(hit is null, $"{where} holds \"{hit}\", which holds \"{mine}\", {what}.");
+		}
 	}
 
 	[Theory]
@@ -126,18 +141,14 @@ public sealed class DemoModeTests : IClassFixture<DemoModeTests.Demo> {
 	[InlineData("api/sizes?path=C:%5C&path=D:%5C&path=E:%5C")]
 	public async Task Answers_HoldNothingOfThisPc(string url) {
 		using var doc = JsonDocument.Parse(await demo.Http.GetStringAsync(url));
-		var strings = Strings(doc.RootElement).ToList();
-		foreach (string mine in ThisPc())
-			Assert.DoesNotContain(strings, s => s.Contains(mine, StringComparison.OrdinalIgnoreCase));
+		HoldsNothingOfThisPc(url, Strings(doc.RootElement));
 	}
 
 	[Fact]
 	public async Task Settings_HoldNothingOfThisPc() {
 		string settings = File.ReadAllText(Path.Combine(demo.Home, "settings.json"));
 		using var doc = JsonDocument.Parse(settings);
-		var strings = Strings(doc.RootElement).ToList();
-		foreach (string mine in ThisPc())
-			Assert.DoesNotContain(strings, s => s.Contains(mine, StringComparison.OrdinalIgnoreCase));
+		HoldsNothingOfThisPc("settings.json", Strings(doc.RootElement));
 		// The settings the page shows, with developer mode on (the file's path among them): the made-up PC's.
 		using var state = JsonDocument.Parse(await demo.Http.GetStringAsync("api/state"));
 		JsonElement config = state.RootElement.GetProperty("config");
