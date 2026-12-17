@@ -116,4 +116,19 @@ public static class HeadlessUi {
 		for (int i = 0; i < 8; i++)
 			Dispatcher.UIThread.RunJobs();
 	}
+
+	/// <summary>
+	/// Pumps until <paramref name="done"/> holds, for work that comes back to the UI thread from elsewhere, such as the
+	/// thread pool: <see cref="Pump"/> runs only what is queued already, and on a busy PC that work can come back later.
+	/// From a body that doesn't await (a timer's wait needs an awaiting one).
+	/// </summary>
+	public static void PumpUntil(Func<bool> done, string waitingFor, double seconds = 30) {
+		var deadline = DateTime.UtcNow.AddSeconds(seconds);
+		while (true) {
+			Pump();
+			if (done()) return;
+			if (DateTime.UtcNow > deadline) throw new TimeoutException($"Waited {seconds} s for {waitingFor}.");
+			Thread.Sleep(10);
+		}
+	}
 }

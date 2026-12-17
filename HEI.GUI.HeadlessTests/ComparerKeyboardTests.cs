@@ -41,6 +41,24 @@ public class ComparerKeyboardTests {
 		HeadlessUi.Pump();
 	}
 
+	/// <summary>A group of files that aren't there, with no thumbnail timestamps: loading yields nothing without ever starting FFmpeg.</summary>
+	static List<LargeThumbnailDuplicateItem> MissingFiles(params string[] names) {
+		var group = Guid.NewGuid();
+		return names
+			.Select(name => new LargeThumbnailDuplicateItem(new DuplicateItemVM(new DuplicateItem {
+				Path = $@"Z:\does\not\exist\{name}", GroupId = group, Similarity = 98.4f,
+			})))
+			.ToList();
+	}
+
+	/// <summary>
+	/// The culling keys act on the comparer's pair, which it has once its thumbnails have loaded: here, found missing,
+	/// after their retries on the thread pool. On a busy PC (the full run, with the other test assemblies beside it) a
+	/// fixed number of pumps can be over first.
+	/// </summary>
+	static void WaitForThePair(ThumbnailComparerVM vm) =>
+		HeadlessUi.PumpUntil(() => !vm.IsLoadingThumbnails && vm.PairInfoText.Length > 0, "the comparer to show its pair");
+
 	/// <summary>Comparer on a two-file group with "Highlight differences" on, its sensitivity slider focused.</summary>
 	static void WithFocusedSensitivitySlider(Action<ThumbnailComparer, ThumbnailComparerVM, Slider, List<LargeThumbnailDuplicateItem>> body) =>
 		// Completes synchronously: nothing in here awaits unless the body does.
@@ -53,18 +71,12 @@ public class ComparerKeyboardTests {
 		HeadlessUi.Shell(); // the comparer takes the main window as its owner
 		bool highlightBefore = SettingsFile.Instance.ThumbnailComparerHighlightDifferences;
 		double sensitivityBefore = SettingsFile.Instance.ThumbnailComparerDiffSensitivity;
-		var group = Guid.NewGuid();
-		// No thumbnail timestamps: loading yields nothing without ever starting FFmpeg.
-		var items = new[] { "left.mp4", "right.mp4" }
-			.Select(name => new LargeThumbnailDuplicateItem(new DuplicateItemVM(new DuplicateItem {
-				Path = $@"Z:\does\not\exist\{name}", GroupId = group, Similarity = 98.4f,
-			})))
-			.ToList();
+		var items = MissingFiles("left.mp4", "right.mp4");
 		var comparer = new ThumbnailComparer(items);
 		var vm = (ThumbnailComparerVM)comparer.DataContext!;
 		comparer.Show();
-		HeadlessUi.Pump();
 		try {
+			WaitForThePair(vm);
 			vm.HighlightDifferences = true;
 			vm.DiffSensitivity = 0.5;
 			HeadlessUi.Pump();
@@ -114,6 +126,63 @@ public class ComparerKeyboardTests {
 			Assert.False(items[0].Item.Checked);
 			Assert.Equal(0.5, vm.DiffSensitivity);
 		}));
+
+	[Fact]
+	public Task CullingKeys_WhileTheThumbnailsLoad_SaySo_AndCheckNothing() => HeadlessUi.Run(() =>
+		WithFocusedSensitivitySlider((comparer, vm, _, items) => {
+			var said = new List<string>();
+			vm.MessageShown += said.Add;
+			vm.IsLoadingThumbnails = true; // as while the next group's thumbnails load
+
+			Press(comparer, PhysicalKey.A);
+			Press(comparer, PhysicalKey.D);
+			Press(comparer, PhysicalKey.Space);
+
+			Assert.DoesNotContain(items, i => i.Item.Checked);
+			Assert.Equal(Enumerable.Repeat(App.Lang["Comparer.StillLoading"], 3), said);
+
+			// Loaded, the same key keeps a side.
+			vm.IsLoadingThumbnails = false;
+			Press(comparer, PhysicalKey.A);
+			Assert.True(items[1].Item.Checked);
+			Assert.False(items[0].Item.Checked);
+		}));
+
+	[Fact]
+	public Task KeepingASide_WhileTheNextGroupLoads_ChecksNoneOfItsFiles() => HeadlessUi.Run(() => {
+		HeadlessUi.Shell(); // the comparer takes the main window as its owner
+		List<LargeThumbnailDuplicateItem> first = MissingFiles("a.mp4", "b.mp4"), next = MissingFiles("c.mp4", "d.mp4");
+		Guid firstGroup = first[0].Item.ItemInfo.GroupId, nextGroup = next[0].Item.ItemInfo.GroupId;
+		var comparer = new ThumbnailComparer(first, firstGroup, (group, forward) => group == firstGroup && forward ? (nextGroup, next) : null);
+		var vm = (ThumbnailComparerVM)comparer.DataContext!;
+		comparer.Show();
+		try {
+			WaitForThePair(vm);
+			var said = new List<string>();
+			vm.MessageShown += said.Add;
+
+			// On to the next group with this one's pair undecided. Its thumbnails load from here, and the pair the first
+			// group's walk was on (0 and 1) used to be culled in the next group's files, unseen.
+			vm.NextGroupCommand!.Execute().Subscribe();
+			Assert.True(vm.IsLoadingThumbnails);
+			// What A runs. Not the key itself: the headless key press runs the UI thread's queue first, and these files'
+			// load (found missing at once) would be done by then. Unpumped, it is still loading here.
+			vm.KeepLeftCommand.Execute().Subscribe();
+
+			Assert.DoesNotContain(first.Concat(next), i => i.Item.Checked);
+			Assert.Equal(App.Lang["Comparer.StillLoading"], said[0]);
+
+			// Loaded, the next group's own walk starts at its first pair.
+			WaitForThePair(vm);
+			Press(comparer, PhysicalKey.A);
+			Assert.True(next[1].Item.Checked);
+			Assert.False(next[0].Item.Checked);
+		}
+		finally {
+			comparer.Hide();
+			HeadlessUi.Pump();
+		}
+	});
 
 	[Fact]
 	public Task KeepingASide_IsSaid_NotOnlyShown() => HeadlessUi.Run(() =>

@@ -410,6 +410,9 @@ namespace HEI.GUI.ViewModels {
 			_loadCts?.Cancel();
 			_frameExtractCts?.Cancel();
 			IsExtractingFrame = false;
+			// The walk was the previous group's: its pair indexes would point at this group's files. The new one comes
+			// once this group's thumbnails have loaded.
+			_pairFlow = null;
 
 			_suppressSelectionUpdates = true;
 			try {
@@ -462,7 +465,13 @@ namespace HEI.GUI.ViewModels {
 		public bool IsRightBest { get; private set => this.RaiseAndSetIfChanged(ref field, value); }
 
 		void ApplyDecision(CullingPairFlow.Decision decision) {
-			if (_pairFlow is null || Items.Count < 2) return;
+			if (Items.Count < 2) return;
+			// The pair is there once the thumbnails have loaded (AssignDefaultSelections). Before that a key or button
+			// used to do nothing without a word, or, while the next group loaded, act on the walk of the group before.
+			if (_pairFlow is null || IsLoadingThumbnails) {
+				ShowMessage(App.Lang["Comparer.StillLoading"]);
+				return;
+			}
 			var step = _pairFlow.Advance(decision);
 
 			if (step.CheckIndex >= 0 && step.CheckIndex < Items.Count) {

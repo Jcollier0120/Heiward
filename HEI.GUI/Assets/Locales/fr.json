@@ -834,6 +834,7 @@
 	"Comparer.NotAMatch": "Pas un doublon",
 	"Comparer.CheckedMessage": "Coché : {0}",
 	"Comparer.NoMoreGroups": "Plus de groupes — terminé.",
+	"Comparer.StillLoading": "Les miniatures sont encore en cours de chargement — réessayez dans un instant.",
 	"Comparer.HintFrame": "image",
 	"Comparer.HintZoom": "zoom",
 	"Comparer.HintNextPair": "paire suivante",

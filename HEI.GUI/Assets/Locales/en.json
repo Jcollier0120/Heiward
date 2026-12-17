@@ -834,6 +834,7 @@
 	"Comparer.NotAMatch": "Not a match",
 	"Comparer.CheckedMessage": "Checked: {0}",
 	"Comparer.NoMoreGroups": "No more groups — you're done.",
+	"Comparer.StillLoading": "Thumbnails are still loading — try again in a moment.",
 	"Comparer.HintFrame": "frame",
 	"Comparer.HintZoom": "zoom",
 	"Comparer.HintNextPair": "next pair",
