@@ -56,6 +56,25 @@ public class NpuPackTests {
 		}
 	}
 
+	/// <summary>
+	/// The QNN package's win-arm64 HTP files are kept, and its license files with them: the plugin is MIT, but the HTP libraries
+	/// come under Qualcomm's AI Stack License, which asks that no notice is removed. The rest (x64, the GPU backend, Genie) isn't.
+	/// </summary>
+	[Theory]
+	[InlineData("runtimes/win-arm64/native/QnnHtp.dll", "QnnHtp.dll")]
+	[InlineData("runtimes/win-arm64/native/QnnHtpPrepare.dll", "QnnHtpPrepare.dll")]
+	[InlineData("runtimes/win-arm64/native/onnxruntime_providers_qnn.dll", "onnxruntime_providers_qnn.dll")]
+	[InlineData("LICENSE", "LICENSE.txt")]
+	[InlineData("Qualcomm_LICENSE.pdf", "Qualcomm_LICENSE.pdf")]
+	[InlineData("ThirdPartyNotices.txt", "ThirdPartyNotices.txt")]
+	[InlineData("runtimes/win-arm64/native/QnnGpu.dll", null)]
+	[InlineData("runtimes/win-x64/native/QnnHtp.dll", null)]
+	[InlineData("runtimes/win-arm64/native/Genie.dll", null)]
+	[InlineData("README.md", null)]
+	[InlineData("docs/LICENSE", null)]
+	public void The_QNN_pack_keeps_its_HTP_files_and_its_licenses(string entry, string? keptAs) =>
+		Assert.Equal(keptAs, QnnPack.Keep(entry));
+
 	[Fact]
 	public void Only_Qualcomm_keeps_an_EP_context_model_the_others_a_cache_folder() {
 		Assert.True(new QnnPack().UsesEpContextModel);

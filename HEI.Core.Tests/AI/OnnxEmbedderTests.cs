@@ -57,6 +57,19 @@ public class OnnxEmbedderTests {
 		}
 	}
 
+	/// <summary>
+	/// DirectML 1.24.4 ends the process while it opens the int8 model (no catch sees it): the GPU session opens the FP32 model
+	/// only, and anything else is refused before the card sees it.
+	/// </summary>
+	[Fact]
+	public void DirectML_OpensTheFp32ModelOnly() {
+		Assert.Equal(NpuComponents.ModelPath, OnnxEmbedder.DirectMLModel(NpuComponents.ModelPath));
+		var refused = Assert.Throws<InvalidOperationException>(() => OnnxEmbedder.DirectMLModel(Path.Combine(AiComponents.AiFolder, AiComponents.ModelFileName)));
+		Assert.Contains(AiComponents.ModelFileName, refused.Message);
+		Assert.Throws<InvalidOperationException>(() => OnnxEmbedder.DirectMLModel(Path.Combine(AiComponents.AiFolder, "model_quantized.onnx")));
+		Assert.Throws<InvalidOperationException>(() => OnnxEmbedder.DirectMLModel(TestModels.TinyEmbedderPath));
+	}
+
 	[Fact]
 	public void SameFrame_EmbedsIdentically_DifferentFramesDoNot() {
 		using var embedder = new OnnxEmbedder(TestModels.TinyEmbedderPath);

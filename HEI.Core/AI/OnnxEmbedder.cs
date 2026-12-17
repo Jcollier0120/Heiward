@@ -295,6 +295,7 @@ namespace HEI.Core.AI {
 		/// the card is the card's work too: in its turn, as the NPU's compile is.
 		/// </summary>
 		static InferenceSession OpenGpuSession(string cardId) {
+			string model = DirectMLModel(NpuComponents.ModelPath);
 			using IDisposable cardTurn = NpuLock.Acquire(cardId);
 			AiComponents.EnsureResolverInstalled();
 			using var options = new SessionOptions();
@@ -302,8 +303,20 @@ namespace HEI.Core.AI {
 			options.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
 			// The card the settings name (DirectML numbers them as DXGI lists them), else Windows' default, the first.
 			options.AppendExecutionProvider_DML(Utils.GpuAdapters.DirectMLDevice);
-			return new InferenceSession(NpuComponents.ModelPath, options);
+			return new InferenceSession(model, options);
 		}
+
+		/// <summary>
+		/// The model DirectML may open: the FP32 model, and no other. ONNX Runtime DirectML 1.24.4 ends the process while it opens
+		/// VDF's int8 model (dynamically quantized): 0xC0000005 in InferenceSession's constructor, which no catch sees (Snapdragon X2
+		/// Elite with its Adreno X2-90, the GPU pack's own files, 2026-12-17). The FP32 model opens and runs there, and so does the int8
+		/// model on the CPU in a process that loaded the DirectML build, so the GPU's fallback to the CPU is safe. Any other model is
+		/// refused here, before the card sees it: the work then runs on the CPU, as after any failure to open.
+		/// </summary>
+		internal static string DirectMLModel(string modelPath) =>
+			string.Equals(Path.GetFileName(modelPath), NpuComponents.ModelFileName, StringComparison.OrdinalIgnoreCase) ? modelPath
+				: throw new InvalidOperationException($"DirectML opens only the FP32 model ({NpuComponents.ModelFileName}), not {Path.GetFileName(modelPath)}: " +
+					$"ONNX Runtime DirectML {GpuComponents.PackVersion} ends the process on a quantized model");
 
 		static (string[] Inputs, string[] Outputs, bool ClsFromHiddenState) DescribeOutputs(InferenceSession session) {
 			string[] input = { session.InputMetadata.Keys.First() };
