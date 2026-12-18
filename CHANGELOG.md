@@ -2,6 +2,18 @@
 
 Each version of Heiward, newest first: what's new, what changed, and what to do before updating.
 
+## 1.12.12
+
+**Small fixes and improvements.**
+
+### What changed
+
+- Small fixes and improvements.
+
+### Before you update
+
+- Nothing: it updates itself as usual.
+
 ## 1.12.11
 
 **Brings 4 changes: Heiward's walkthrough video and screenshots now show real photos and videos; AI matching on a graphics card can't be pointed at a model that would end Heiward, and the Snapdragon NPU pack's licenses are named right and kept; Copies of videos are checked for their colours, and two pictures too plain to tell apart are no longer checked for removal; Setup names Qualcomm's license for the Snapdragon NPU's libraries before it downloads them, and lets you read it.**
