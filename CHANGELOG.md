@@ -4,7 +4,12 @@ Each version of Heiward, newest first: what's new, what changed, and what to do 
 
 ## 1.12.11
 
-**Brings 3 changes: Heiward's walkthrough video and screenshots now show real photos and videos; AI matching on a graphics card can't be pointed at a model that would end Heiward, and the Snapdragon NPU pack's licenses are named right and kept; Copies of videos are checked for their colours, and two pictures too plain to tell apart are no longer checked for removal.**
+**Brings 4 changes: Heiward's walkthrough video and screenshots now show real photos and videos; AI matching on a graphics card can't be pointed at a model that would end Heiward, and the Snapdragon NPU pack's licenses are named right and kept; Copies of videos are checked for their colours, and two pictures too plain to tell apart are no longer checked for removal; Setup names Qualcomm's license for the Snapdragon NPU's libraries before it downloads them, and lets you read it.**
+
+### What's new
+
+- On a PC with a Snapdragon NPU, setup's "Your PC" step now says that setup downloads Qualcomm's libraries for the NPU, whichever device you pick. It also says they come under Qualcomm's own terms, the Qualcomm AI Stack License, which setting up Heiward accepts. The license's name is a link that opens Qualcomm's own copy of the license, read from the same pinned package the libraries come from.
+- Setup from the command line (`hei install`) names the license the same way, just before it downloads the NPU pack.
 
 ### What changed
 
@@ -22,6 +27,7 @@ Each version of Heiward, newest first: what's new, what changed, and what to do 
 
 - Nothing: it updates itself as usual. A pack downloaded before this version doesn't get its license files until it's downloaded again; the third-party notices name both licenses either way.
 - Nothing: it updates itself as usual. The first review after updating reads a few frames of each video copy again to compare its colours, once; after that the answer is kept until a file changes.
+- Nothing: it updates itself as usual. Nothing changes on a PC without a Snapdragon NPU.
 
 ## 1.12.10
 
