@@ -1350,6 +1350,19 @@ function renderGlance(g) {
 const shortDate = (iso) => new Date(iso).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
 /**
+ * A Dev Drive whose measure is out of date (disk.stale: its file has grown, or the drive holds less, by what a run must
+ * win back since the job measured it): what changed since, and that Heiward measures again (measuring: asked already).
+ */
+function devDrivesStale(disk, measuring) {
+  const s = disk.stale;
+  const when = disk.measuredUtc ? ' ' + ago(disk.measuredUtc) : '';
+  const grown = s.grownBytes >= 2 ** 30 ? 'its file has grown ' + bytes(s.grownBytes) : '';
+  const freed = s.freedBytes >= 2 ** 30 ? 'the drive holds ' + bytes(s.freedBytes) + ' less' : '';
+  const what = grown && freed ? grown + ' and ' + freed + ' since' : grown ? grown + ' since' : freed ? freed + ' than when' : 'more of its file is unused than when';
+  return what + ' Heiward measured it' + when + ', so ' + (measuring ? 'Heiward is measuring again.' : 'Heiward measures it again within the hour.');
+}
+
+/**
  * Under At a glance: each Dev Drive's file (an expandable virtual disk), how much more it holds on its drive than the
  * Dev Drive uses, and the job that wins that back at a restart or shutdown: its card while it's off, its next and last
  * run once it's on (and an update for an older job, which a restart alone starts). Nothing on a PC without such disks.
@@ -1368,9 +1381,11 @@ function renderDevDrives(d) {
     // What can really come back once the job has measured it (winBytes): the file's blocks that hold no data. Before,
     // only how much more the file holds than the drive uses, which is often far more than can come back.
     const win = disk.winBytes;
-    const spread = win != null ? disk.slackBytes - win : 0;
+    const spread = win != null && !disk.stale ? disk.slackBytes - win : 0;
+    // A measure out of date (disk.stale): what changed since, never what could come back then as if it were now.
     li.append(el('b', null, disk.name + ': '),
-      win != null
+      disk.stale ? el('span', null, devDrivesStale(disk, d.measuring))
+      : win != null
         ? win >= 2 ** 30 ? el('span', 'good-text', bytes(win) + ' can come back.') : el('span', 'muted', 'nothing much can come back now.')
         : disk.slackBytes >= 2 ** 30 ? el('span', null, 'its file holds ' + bytes(disk.slackBytes) + ' more than it uses.') : el('span', 'muted', 'nothing much to win back.'),
       el('span', 'muted', ' It uses ' + bytes(disk.usedBytes) + ' of its ' + bytes(disk.fileBytes) + ' file (on ' + host + ').' +
@@ -1422,6 +1437,7 @@ function renderDevDrives(d) {
     else if (d.waitsUntilUtc) st.append(el('li', 'muted', 'Next: from ' + shortDate(d.waitsUntilUtc) + ', when enough can come back' +
       (d.waitsAfterMiss ? ': the last time didn\'t work, so it waits a while before trying again.' : '.')));
     else if (d.worthBytes > 0) st.append(el('li', null, 'Next: at a restart' + (d.atShutdown ? ' or shutdown' : '') + ' soon. Heiward gets it ready within the hour (' + about + bytes(d.worthBytes) + ').'));
+    else if (d.stale) st.append(el('li', 'muted', d.measuring ? 'Next: Heiward is measuring again how much can come back.' : 'Next: Heiward measures again within the hour how much can come back.'));
     else if (d.measured && d.disks.some((x) => x.approved && x.winBytes == null)) st.append(el('li', 'muted', 'Next: Heiward measures within the hour how much can come back.'));
     else st.append(el('li', 'muted', 'Next: once ' + bytes(d.thresholds.worthBytes) + ' or more can come back. Heiward looks every day.'));
     const r = d.lastRun;

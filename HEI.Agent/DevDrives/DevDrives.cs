@@ -40,6 +40,15 @@ namespace HEI.Agent {
 		/// </summary>
 		public long? WinBytes { get; init; }
 
+		/// <summary>When the job took <see cref="WinBytes"/>'s measure; null without one, or from a job that didn't say.</summary>
+		public DateTime? MeasuredUtc { get; init; }
+		/// <summary>
+		/// What that measure was taken against: the file's size and its volumes' used space then (state.json's blocks). Null
+		/// without a measure, or from a state.json that doesn't say: then nothing tells it's out of date (<see cref="DevDrives.Stale"/>).
+		/// </summary>
+		public long? MeasuredFileBytes { get; init; }
+		public long? MeasuredUsedBytes { get; init; }
+
 		/// <summary>"E: Dev Data", "Dev Data", "E:": how the page names it.</summary>
 		public string Name => string.Join(" ", new[] { string.Join(", ", Letters.Select(l => l.TrimEnd('\\'))), Label }.Where(s => s.Length > 0)) is { Length: > 0 } n ? n : Path.GetFileNameWithoutExtension(File);
 	}
@@ -206,6 +215,8 @@ namespace HEI.Agent {
 		public const int LeastSeconds = 30;
 		/// <summary>"Get ready" asked at most this often, unless a disk needs putting back.</summary>
 		static readonly TimeSpan AskEvery = TimeSpan.FromHours(6);
+		/// <summary>"Get ready" asked to measure again, a measure out of date (<see cref="Stale"/>), at most this often.</summary>
+		internal static readonly TimeSpan StaleAskEvery = TimeSpan.FromHours(1);
 		/// <summary>The measure is kept this long: the page asks every 20 seconds, and it doesn't change by the second.</summary>
 		static readonly TimeSpan KeepMeasure = TimeSpan.FromSeconds(60);
 
@@ -244,7 +255,34 @@ namespace HEI.Agent {
 		internal static IReadOnlyList<VirtualDisk> Measured(IReadOnlyList<VirtualDisk> disks, DevDrivesState? state) =>
 			state?.Blocks is not { Count: > 0 } blocks ? disks : disks.Select(d =>
 				blocks.FirstOrDefault(b => b.File.Equals(d.File, StringComparison.OrdinalIgnoreCase)) is { Error: 0, BlockBytes: > 0 } b && b.FileBytes <= d.FileBytes
-					? d with { WinBytes = Math.Min(b.FreeBytes, d.SlackBytes) } : d).ToList();
+					? d with {
+						WinBytes = Math.Min(b.FreeBytes, d.SlackBytes), MeasuredUtc = b.MeasuredUtc,
+						// A state.json without the file's size then (0) doesn't say what the measure was taken against either.
+						MeasuredFileBytes = b.FileBytes > 0 ? b.FileBytes : null, MeasuredUsedBytes = b.FileBytes > 0 ? b.UsedBytes : null,
+					} : d).ToList();
+
+		/// <summary>
+		/// How a disk changed since the job measured it (<see cref="Measured"/>), from what Heiward reads without SYSTEM: how
+		/// much its file has grown, how much less its volumes use, and how much more its file holds than they use (its
+		/// slack) than then. Null without a measure that says what it was taken against (an older state.json).
+		/// </summary>
+		internal static (long GrownBytes, long FreedBytes, long SlackGrownBytes)? Since(VirtualDisk d) =>
+			d.WinBytes != null && d.MeasuredFileBytes is long file && d.MeasuredUsedBytes is long used
+				? (d.FileBytes - file, used - d.UsedBytes, d.SlackBytes - Math.Max(0, file - used)) : null;
+
+		/// <summary>
+		/// A disk's measure is out of date: since the job took it, its file's slack has grown by what a run must win back on
+		/// its host drive (<see cref="WorthOn"/>), or its volumes' used space has dropped by as much. Only the job can measure
+		/// what can really come back (whole empty blocks, as SYSTEM), and it measures only when asked or daily: so an old small
+		/// measure would keep it from being asked. Then "Get ready" is asked to measure again (<see cref="Ask"/>).
+		/// </summary>
+		internal static bool Stale(VirtualDisk d, DevDrivesPlan rules) => Since(d) is { } c && Math.Max(c.SlackGrownBytes, c.FreedBytes) >= WorthOn(d, rules);
+
+		/// <summary>The host drive is below <see cref="DevDrivesPlan.LowHostPercent"/>% free.</summary>
+		static bool LowHost(VirtualDisk d, DevDrivesPlan rules) => d.HostTotalBytes > 0 && 100.0 * d.HostFreeBytes / d.HostTotalBytes < rules.LowHostPercent;
+
+		/// <summary>What a run must win back on a disk's host drive: <see cref="DevDrivesPlan.WorthBytes"/>, less when it's low on space.</summary>
+		internal static long WorthOn(VirtualDisk d, DevDrivesPlan rules) => LowHost(d, rules) ? rules.LowHostWorthBytes : rules.WorthBytes;
 
 		/// <summary>
 		/// What a disk counts for: what it can really give back once the job measures it (<paramref name="measured"/>:
@@ -261,11 +299,8 @@ namespace HEI.Agent {
 		internal static List<VirtualDisk> Worth(IReadOnlyList<VirtualDisk> disks, DevDrivesPlan rules, IReadOnlyCollection<string>? approved = null, bool measured = false) {
 			var chosen = new List<VirtualDisk>();
 			var fit = disks.Where(d => Can(d, measured) >= rules.MinDiskBytes && (approved == null || approved.Contains(d.File, StringComparer.OrdinalIgnoreCase)));
-			foreach (var host in fit.GroupBy(d => d.HostRoot, StringComparer.OrdinalIgnoreCase)) {
-				VirtualDisk d0 = host.First();
-				bool low = d0.HostTotalBytes > 0 && 100.0 * d0.HostFreeBytes / d0.HostTotalBytes < rules.LowHostPercent;
-				if (host.Sum(d => Can(d, measured)) >= (low ? rules.LowHostWorthBytes : rules.WorthBytes)) chosen.AddRange(host);
-			}
+			foreach (var host in fit.GroupBy(d => d.HostRoot, StringComparer.OrdinalIgnoreCase))
+				if (host.Sum(d => Can(d, measured)) >= WorthOn(host.First(), rules)) chosen.AddRange(host);
 			return chosen.OrderByDescending(d => Can(d, measured)).ToList();
 		}
 
@@ -369,6 +404,10 @@ namespace HEI.Agent {
 			public List<VirtualDisk> Offer => DevDrives.Worth(Disks, Rules);
 			/// <summary>The job measures, and an approved disk attached has no measure yet (or one a compaction made out of date): "Get ready" measures it.</summary>
 			public bool Unmeasured => Measures && Disks.Any(d => d.WinBytes == null && Plan!.Disks.Contains(d.File, StringComparer.OrdinalIgnoreCase));
+			/// <summary>The approved disks whose measure is out of date (<see cref="DevDrives.Stale"/>): the card doesn't show it as now, and "Get ready" measures them again.</summary>
+			public List<VirtualDisk> Stale => Measures ? Disks.Where(d => Plan!.Disks.Contains(d.File, StringComparer.OrdinalIgnoreCase) && DevDrives.Stale(d, Rules)).ToList() : [];
+			/// <summary>Heiward asked "Get ready" within the hour, after the out-of-date measures were taken: it's measuring again.</summary>
+			public bool Measuring => Notes.AskedUtc is { } asked && asked <= NowUtc && NowUtc - asked < StaleAskEvery && Stale.All(d => d.MeasuredUtc is not { } at || asked >= at);
 			/// <summary>What the next run would win back (the job on), or the most the card's offer could (off).</summary>
 			public long WorthBytes => Plan != null ? Worth.Sum(d => Can(d, Measures)) : Offer.Sum(d => d.SlackBytes);
 			public bool Armed => State?.ArmedUtc != null;
@@ -457,11 +496,17 @@ namespace HEI.Agent {
 		/// virtual disk and without the job. The files' paths only with developer mode on (<paramref name="paths"/>).
 		/// <paramref name="pending"/> comes first: <see cref="Pending"/> notes a request that just ended, which <paramref name="look"/> then reads.
 		/// </summary>
-		internal static object? View(string? pending, Func<Look> look, bool paths, bool manor) => View(look(), paths, manor, pending);
+		internal static object? View(string? pending, Func<Look> look, bool paths, bool manor) {
+			Look now = look();
+			// A measure out of date, seen as the page asks: the tend asks "Get ready" now, not at its next hourly round.
+			if (Ask(now) == StaleWhy) Wake(now.NowUtc);
+			return View(now, paths, manor, pending);
+		}
 
 		internal static object? View(Look look, bool paths, bool manor, string? pending) {
 			if (look.Disks.Count == 0 && look.Plan == null) return null;
 			var worth = look.Plan != null ? look.Worth : look.Offer;
+			var stale = look.Stale;
 			DevDrivesRun? last = look.LastRun;
 			return new {
 				on = look.Plan != null,
@@ -473,10 +518,17 @@ namespace HEI.Agent {
 					fileBytes = d.FileBytes, maxBytes = d.MaxBytes, usedBytes = d.UsedBytes, slackBytes = d.SlackBytes, growBytes = d.GrowBytes,
 					// What a compaction can really give back, as the job measured it: null until it has.
 					winBytes = d.WinBytes,
+					measuredUtc = d.WinBytes != null ? d.MeasuredUtc : null,
+					// That measure is out of date: how much the file has grown and how much less the drive holds since (each 0 at
+					// least), which the card says in place of what could come back then. Null while it isn't.
+					stale = stale.Contains(d) && Since(d) is { } c ? new { grownBytes = Math.Max(0, c.GrownBytes), freedBytes = Math.Max(0, c.FreedBytes) } : null,
 					hostFreeBytes = d.HostFreeBytes, beyondHostBytes = d.BeyondHostBytes,
 					approved = look.Plan?.Disks.Contains(d.File, StringComparer.OrdinalIgnoreCase) ?? false,
 					chosen = worth.Contains(d),
 				}),
+				// An approved disk's measure is out of date, and whether Heiward has asked the job to measure again since.
+				stale = stale.Count > 0,
+				measuring = stale.Count > 0 && look.Measuring,
 				slackBytes = look.Disks.Sum(d => d.SlackBytes),
 				// What the next run would win back, or the card offers: 0 when it isn't worth a restart. Measured (the
 				// disks' blocks holding no data) once the job measures; before, the most it could be.
@@ -572,17 +624,57 @@ namespace HEI.Agent {
 
 		// ---------------------------------------------------------------- tending, from the page's process
 
-		/// <summary>The page's own clock for the job: two minutes after it starts, then hourly, until it stops.</summary>
+		static TaskCompletionSource? waking;
+		static DateTime wokenUtc;
+
+		/// <summary>
+		/// The page's own clock for the job: two minutes after it starts, then hourly, until it stops; and at once when the
+		/// page sees a measure out of date (<see cref="Wake"/>).
+		/// </summary>
 		public static async Task RunAsync(AgentConfig cfg, CancellationToken ct) {
 			try {
 				await Task.Delay(TimeSpan.FromMinutes(2), ct);
 				while (!ct.IsCancellationRequested) {
+					var wake = waking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 					try { await TendAsync(cfg, ct); }
 					catch (Exception e) when (e is not OperationCanceledException) { AgentPaths.AppendLog("Dev Drives: tending failed: " + e.Message); }
-					await Task.Delay(TimeSpan.FromHours(1), ct);
+					try { await wake.Task.WaitAsync(TimeSpan.FromHours(1), ct); }
+					catch (TimeoutException) { /* the hourly round */ }
 				}
 			}
 			catch (OperationCanceledException) { /* the page is closing */ }
+		}
+
+		/// <summary>
+		/// Wakes the tend now (<see cref="RunAsync"/>): at most every <see cref="StaleAskEvery"/>, so a page asking every 20
+		/// seconds never asks "Get ready" that often, even were Heiward's notes not saved. Never in the demo.
+		/// </summary>
+		static void Wake(DateTime nowUtc) {
+			if (DemoMode.World != null || (nowUtc - wokenUtc < StaleAskEvery && nowUtc >= wokenUtc)) return;
+			wokenUtc = nowUtc;
+			waking?.TrySetResult();
+		}
+
+		/// <summary><see cref="Ask"/>'s reason when a measure is out of date: the only one the page wakes the tend for.</summary>
+		internal const string StaleWhy = "to measure again";
+
+		/// <summary>
+		/// Why the tend asks "Get ready" now, for its log; null when it doesn't. At once to put a drive back; to disarm, arm
+		/// or measure what can come back at most every <see cref="AskEvery"/>; and to measure again, a measure out of date
+		/// (<see cref="Stale"/>), at most every <see cref="StaleAskEvery"/>, although the old measure says too little.
+		/// Turned off on the card: only to put a drive back, or to disarm (the choice disarms at once; this is if that didn't).
+		/// </summary>
+		internal static string? Ask(Look look) {
+			if (look.Plan == null) return null;
+			if (look.Missing) return "to put a drive back";
+			// Since Heiward last asked; null when it hasn't, or the clock went back past it.
+			TimeSpan? since = look.Notes.AskedUtc is { } asked && asked <= look.NowUtc ? look.NowUtc - asked : null;
+			bool often = since < AskEvery;
+			if (look.Armed && (look.Off || look.Worth.Count == 0)) return often ? null : "to disarm";
+			if (look.Off) return null;
+			if (!look.Armed && look.Worth.Count > 0 && look.WaitsUntilUtc == null) return often ? null : "to arm";
+			if (look.Unmeasured) return often ? null : "to measure";
+			return look.Stale.Count > 0 && !(since < StaleAskEvery) ? StaleWhy : null;
 		}
 
 		/// <summary>
@@ -605,15 +697,14 @@ namespace HEI.Agent {
 				}
 				return;
 			}
-			// Turned off on the card: asked only to put a drive back, or to disarm (the choice disarms at once; this is if that didn't).
-			bool due = look.Missing
-				|| (look.Armed && (look.Off || look.Worth.Count == 0))
-				|| (!look.Off && ((!look.Armed && look.Worth.Count > 0 && look.WaitsUntilUtc == null) || look.Unmeasured));
-			if (due && (look.Missing || notes.AskedUtc is not { } asked || look.NowUtc - asked >= AskEvery || asked > look.NowUtc)) {
+			if (Ask(look) is { } why) {
 				notes.AskedUtc = look.NowUtc;
 				notes.Save();
 				string? error = await AskReadyAsync(look.Plan, ct);
-				AgentPaths.AppendLog(error == null ? "Dev Drives: asked the job to get ready" : "Dev Drives: couldn't ask the job to get ready: " + error);
+				// A measure out of date: which disk, and how it changed since, so the log says why.
+				string what = why == StaleWhy ? why + ": " + string.Join("; ", look.Stale.Select(d => Since(d) is { } c
+					? $"{d.Name} measured {d.MeasuredUtc:u}, its file grown {Format.Bytes(Math.Max(0, c.GrownBytes))} since and holding {Format.Bytes(c.SlackGrownBytes)} more than its drive uses" : d.Name)) : why;
+				AgentPaths.AppendLog(error == null ? $"Dev Drives: asked the job to get ready ({what})" : $"Dev Drives: couldn't ask the job to get ready ({what}): " + error);
 			}
 			if (standalone && look.LastRun is { EndedUtc: { } ended } run && run.Outcome != "waited" && (notes.ToldRunUtc == null || ended > notes.ToldRunUtc)) {
 				notes.ToldRunUtc = ended;
